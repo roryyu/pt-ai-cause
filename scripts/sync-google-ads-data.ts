@@ -1,0 +1,40 @@
+/**
+ * Google Ads 投放数据同步脚本（CLI 入口）
+ *
+ * 核心逻辑在 lib/server/integrations/google-ads-sync.ts（与
+ * `POST /api/v1/syncs/google-ads` 服务内触发共用），本脚本仅负责
+ * 环境变量加载、--days / --from+--to 参数解析与控制台输出。
+ *
+ * 运行：npx tsx scripts/sync-google-ads-data.ts [--days N | --from YYYY-MM-DD --to YYYY-MM-DD]
+ *   --days N       回补近 N 天（默认 1：仅昨日，按各账户时区；转化回传延迟可放大）
+ *   --from / --to  回补绝对日期区间（含端点，YYYY-MM-DD，账户时区）；同时提供时优先于 --days
+ * 账户范围：数据源配置了经理账户（loginCustomerId）时自动枚举其下全部启用客户账号逐个同步
+ * 前置：.env GOOGLE_APPLICATION_CREDENTIALS（ADC）+ 已注册 Google Ads 数据源默认账户
+ *      （npx tsx scripts/init-google-ads-source.ts --customer-id ... [--login-customer-id ...]）
+ * 幂等：重复执行为 upsert（PK stat_date×customer_id×campaign_id），可安全重跑。
+ */
+export {}; // 标记为模块（顶层 await 需要）
+
+process.loadEnvFile?.();
+
+// --days N 解析（默认 1：仅昨日）
+const daysArgIdx = process.argv.indexOf("--days");
+const days = daysArgIdx >= 0 ? Math.max(1, Number(process.argv[daysArgIdx + 1]) || 1) : 1;
+// --from / --to 解析（绝对日期区间 YYYY-MM-DD，回补历史中段；同时提供时优先于 --days）
+const fromIdx = process.argv.indexOf("--from");
+const toIdx = process.argv.indexOf("--to");
+const from = fromIdx >= 0 ? process.argv[fromIdx + 1] : undefined;
+const to = toIdx >= 0 ? process.argv[toIdx + 1] : undefined;
+
+// 动态导入：确保 .env 先于 env 校验加载（静态 import 会提升先于 loadEnvFile 执行）
+const { runGoogleAdsSync } = await import("../lib/server/integrations/google-ads-sync");
+
+runGoogleAdsSync({ days, from, to, onLog: console.log })
+  .then((result) => {
+    if (result.skipped) console.log(`（本次跳过：${result.skipped}）`);
+    process.exit(result.ok ? 0 : 1);
+  })
+  .catch((err) => {
+    console.error("Google Ads 数据同步失败:", err instanceof Error ? err.message : err);
+    process.exit(1);
+  });

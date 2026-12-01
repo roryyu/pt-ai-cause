@@ -1,0 +1,54 @@
+import { z } from "zod";
+import {
+  ApiError,
+  handleApiError,
+  ok,
+  readJson,
+  requireActor,
+} from "@/lib/server/api-runtime";
+import {
+  GoogleAdsSyncConfigError,
+  runGoogleAdsSync,
+} from "@/lib/server/integrations/google-ads-sync";
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const SyncGoogleAdsSchema = z
+  .object({
+    /** 回补天数（默认 1：仅昨日，按账户时区；Google Ads 转化回传有延迟，可放大覆盖修正窗口） */
+    days: z.number().int().min(1).max(400).optional(),
+    /** 绝对区间起（YYYY-MM-DD，含端点，账户时区）；与 to 同时提供时按绝对日期回补历史中段，优先于 days */
+    from: z.string().regex(ISO_DATE).optional(),
+    /** 绝对区间止（YYYY-MM-DD，含端点）；须与 from 同时提供 */
+    to: z.string().regex(ISO_DATE).optional(),
+  })
+  .refine((d) => Boolean(d.from) === Boolean(d.to), {
+    message: "from 与 to 必须同时提供",
+    path: ["from"],
+  });
+
+/**
+ * POST /api/v1/syncs/google-ads — 触发 Google Ads 投放数据同步（API → 本地 PG → 语义层）
+ *
+ * 粒度：日×客户账户×Campaign（每天每个 Campaign 一条），落 data.google_ads_daily_metrics。
+ * 账户范围：数据源配置了经理账户（loginCustomerId）时，自动枚举其下全部启用投放客户账号逐个同步；
+ * 「昨日」按各账户自己的时区计算。
+ * 定时驱动方式（项目无常驻定时器，与 /api/v1/syncs/adjust 同一约定）：
+ * 外部 cron 每日调用，如：
+ *   0 10 * * * curl -X POST http://localhost:3100/api/v1/syncs/google-ads
+ * （每日拉账户时区的昨日数据；幂等可重跑。转化回传延迟需回补时 -d '{"days":3}'）
+ * 回补历史中段用绝对区间：-d '{"from":"2026-05-01","to":"2026-05-30"}'
+ */
+export async function POST(request: Request) {
+  try {
+    await requireActor(request);
+    const input = SyncGoogleAdsSchema.parse(await readJson<unknown>(request).catch(() => ({})));
+
+    const result = await runGoogleAdsSync(input);
+    return ok(result);
+  } catch (error) {
+    if (error instanceof GoogleAdsSyncConfigError) {
+      return handleApiError(new ApiError(503, "GOOGLE_ADS_NOT_CONFIGURED", error.message));
+    }
+    return handleApiError(error);
+  }
+}
