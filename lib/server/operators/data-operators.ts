@@ -300,22 +300,24 @@ const DATE_INPUT = z.string().regex(DATE_REGEX);
  * 这些表由定时同步任务持续入库，取数一律本地 SQL，即使本地 SQL 总开关
  * （ASK_LOCAL_SQL_ENABLED）关闭也豁免放行；不走 API 直查分流。
  */
-export const LOCAL_SYNCED_TABLES = new Set(["google_ads_daily_metrics"]);
+export const LOCAL_SYNCED_TABLES = new Set(["google_ads_daily_metrics", "adjust_daily_metrics"]);
 
 /** 解析指标所属数据源：API 源返回其配置（走 cachedRestRequest 本地缓存+直查），PG/内置源返回 null（走本地 SQL）。
- * Google Ads 源例外：数据已同步落地 data.google_ads_daily_metrics，一律本地 SQL，不再 API 直查。 */
+ * Google Ads / Adjust 源例外：数据已同步落地 data.google_ads_daily_metrics / data.adjust_daily_metrics，
+ * 一律本地 SQL（拼 options → 拼 SQL → 本地查询），不再 API 直查。 */
 async function resolveApiSource(dataSourceId?: string | null): Promise<ResolvedDataSource | null> {
   if (!dataSourceId) return null;
   const source = (await listDataSources()).find((s) => s.id === dataSourceId);
   if (!source || source.type !== "api" || !source.apiConfig?.endpoint) return null;
   if (source.apiConfig.protocol === "google_ads") return null;
+  if (isAdjustEndpoint(source.apiConfig.endpoint)) return null;
   return source;
 }
 
 /**
  * 算子本地 SQL 执行入口（统一护栏）：ASK_LOCAL_SQL_ENABLED=false 时拒绝执行，
  * /ask 仅经 API 数据源取数；开关开启时走只读查询。
- * 例外：已同步落地白名单表（LOCAL_SYNCED_TABLES，如 Google Ads 每日指标）不受总开关限制，
+ * 例外：已同步落地白名单表（LOCAL_SYNCED_TABLES，如 Google Ads / Adjust 每日指标）不受总开关限制，
  * 传入目标表名（schema.table）即可豁免放行。
  */
 function executeLocalOperatorSql(sql: string, options: { maxRows: number }, table?: string) {

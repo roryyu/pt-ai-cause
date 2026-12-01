@@ -24,6 +24,19 @@ export type TablePayload = {
 
 export type Citation = { no: number; title: string; url: string };
 
+/**
+ * 本轮取数方式（ask 输入框上方下拉）
+ * - none：默认链路（本地算子/SQL + 各源全源覆盖）
+ * - google_ads / adjust：只直查对应官方 API，不走本地落地表
+ */
+export type ApiQueryMode = "none" | "google_ads" | "adjust";
+
+export const API_QUERY_MODE_LABELS: Record<ApiQueryMode, string> = {
+  none: "不使用api",
+  google_ads: "使用Google Ads Api",
+  adjust: "使用Adjust Api",
+};
+
 export type AgentPhase = "routing" | "data_analysis" | "research" | "analyzing" | "critique" | "synthesis";
 
 export type AgentEvent =

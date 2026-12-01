@@ -27,6 +27,8 @@ const AskRequestSchema = z.object({
   dataSourceIds: z.array(z.string()).optional(),
   /** 多轮追问：父问题 ID（取其问答构建对话历史） */
   parentQuestionId: z.string().optional(),
+  /** 取数方式（输入框上方下拉）：none 走默认链路；google_ads / adjust 只直查对应官方 API */
+  apiMode: z.enum(["none", "google_ads", "adjust"]).optional(),
   /** 结构化返回契约（可选，口径同 MCP ask 工具）：从原始查询表格抽取扁平行数组落 answer.structured */
   responseSchema: responseSchemaSpec.optional(),
 });
@@ -60,6 +62,7 @@ export async function POST(request: Request) {
           kind: "ask",
           ...(input.dataSourceIds ? { dataSourceIds: input.dataSourceIds } : {}),
           ...(input.parentQuestionId ? { parentQuestionId: input.parentQuestionId } : {}),
+          ...(input.apiMode && input.apiMode !== "none" ? { apiMode: input.apiMode } : {}),
           ...(input.responseSchema ? { responseSchema: input.responseSchema } : {}),
         },
         status: "analyzing",
@@ -71,6 +74,7 @@ export async function POST(request: Request) {
         const result = await runAgentWorkflow({
           questionId,
           question: input.question,
+          apiMode: input.apiMode,
           history,
           sink: (event: AgentEvent) => send(event),
           responseSchema: input.responseSchema,

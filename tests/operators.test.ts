@@ -350,15 +350,16 @@ describe("runOperator 参数校验与执行", () => {
 
 // ─── 统一取数分流层：API 源自动本地缓存+API 直查，PG 源本地 SQL（20260904 架构重构） ──
 
-/** 与 scripts/sync-adjust-data.ts 挂载的 Adjust 语义模型同构（含 dataSourceId + apiSlug 标注） */
-const ADJUST_MODEL: SemanticModelDef = {
-  id: "semantic_model_adjust_daily",
-  name: "Adjust 投放日指标",
+/** 通用 partner API 源语义模型（非 Adjust 域名、非白名单表；含 dataSourceId + apiSlug 标注，
+ * 验证通用 API 分流层：slug 映射/扩维落库/缓存/回退；Adjust 已切本地落地表，见文末专属 describe） */
+const PARTNER_MODEL: SemanticModelDef = {
+  id: "semantic_model_partner_daily",
+  name: "Partner 投放日指标",
   schema: "data",
-  table: "adjust_daily_metrics",
+  table: "partner_daily_metrics",
   timeColumn: "stat_date",
   description: "",
-  dataSourceId: "data_source_adjust",
+  dataSourceId: "data_source_partner",
   metrics: [
     { id: "installs", name: "安装量", column: "installs", agg: "sum", description: "" },
     { id: "register_cnt", name: "注册数", column: "register_cnt", agg: "sum", apiSlug: "register_events", description: "" },
@@ -371,11 +372,11 @@ const ADJUST_MODEL: SemanticModelDef = {
   ],
 };
 
-const ADJUST_SOURCE = {
-  id: "data_source_adjust",
-  name: "Adjust 报告服务",
+const PARTNER_SOURCE = {
+  id: "data_source_partner",
+  name: "Partner 报告服务",
   type: "api",
-  apiConfig: { endpoint: "https://rs.adjust.com/reports-service", protocol: "rest", authType: "bearer", authToken: "token" },
+  apiConfig: { endpoint: "https://api.partner.example.com/reports", protocol: "rest", authType: "bearer", authToken: "token" },
   builtin: false,
   status: "active",
 } as never;
@@ -383,8 +384,8 @@ const ADJUST_SOURCE = {
 describe("统一取数分流层（API 源自动本地缓存+API 直查，PG 源本地 SQL）", () => {
   beforeEach(() => {
     envMock.ADJUST_QUERY_CACHE_ENABLED = true;
-    listAllModelsMock.mockResolvedValue([...DEMO_SEMANTIC_MODELS, ADJUST_MODEL] as never);
-    listDataSourcesMock.mockResolvedValue([ADJUST_SOURCE]);
+    listAllModelsMock.mockResolvedValue([...DEMO_SEMANTIC_MODELS, PARTNER_MODEL] as never);
+    listDataSourcesMock.mockResolvedValue([PARTNER_SOURCE]);
     cachedRestRequestMock.mockReset();
     persistMock.mockClear();
   });
@@ -400,13 +401,13 @@ describe("统一取数分流层（API 源自动本地缓存+API 直查，PG 源�
     });
     expect(result.ok).toBe(true);
     const [config, request, options] = cachedRestRequestMock.mock.calls[0]!;
-    expect(config.endpoint).toBe("https://rs.adjust.com/reports-service");
+    expect(config.endpoint).toBe("https://api.partner.example.com/reports");
     expect(request.path).toBe("report");                              // JSON 终端（额外获得 totals 校验）
     expect(request.params?.["metrics"]).toBe("register_events");   // 本地 register_cnt → 上游 slug
     // 扩维请求模型全维度（含时间维度 day）：响应满足分解落库粒度条件
     expect(request.params?.["dimensions"]).toBe("network,country_code,day");
     expect(request.params?.["date_period"]).toBe("2026-09-03:2026-09-03");
-    expect(options.sourceId).toBe("data_source_adjust");
+    expect(options.sourceId).toBe("data_source_partner");
     expect(options.maxBodyBytes).toBe(EXPANDED_MAX_BODY_BYTES);      // 扩维路径放宽 200KB 默认限制
     expect(queryMock).not.toHaveBeenCalled();                       // 未走本地 SQL
     expect(result.columns).toEqual(["network", "register_cnt"]);    // 列名映射回本地 id
@@ -416,7 +417,7 @@ describe("统一取数分流层（API 源自动本地缓存+API 直查，PG 源�
     expect(result.notes.join(" ")).toContain("内存聚合");
     // 扩维后 miss 真实响应覆盖全维度 → 触发分解落库（仅响应实际返回的指标列）
     expect(persistMock).toHaveBeenCalledTimes(1);
-    expect(persistMock.mock.calls[0]![0].id).toBe("semantic_model_adjust_daily");
+    expect(persistMock.mock.calls[0]![0].id).toBe("semantic_model_partner_daily");
   });
 
   it("filter：API 源模型经 cachedRestRequest 取全维度明细（含时间维度），slug 自动映射回本地 id（CSV 响应兼容）", async () => {
@@ -426,7 +427,7 @@ describe("统一取数分流层（API 源自动本地缓存+API 直查，PG 源�
       elapsedMs: 400, truncated: false, fromCache: false, cacheState: "miss",
     } as never);
     const result = await runOperator("filter", {
-      model: "semantic_model_adjust_daily", from: "2026-09-03", to: "2026-09-03",
+      model: "semantic_model_partner_daily", from: "2026-09-03", to: "2026-09-03",
     });
     expect(result.ok).toBe(true);
     const [, request, options] = cachedRestRequestMock.mock.calls[0]!;
@@ -448,14 +449,14 @@ describe("统一取数分流层（API 源自动本地缓存+API 直查，PG 源�
       elapsedMs: 400, truncated: false, fromCache: false, cacheState: "miss",
     } as never);
     const result = await runOperator("filter", {
-      model: "semantic_model_adjust_daily", from: "2026-09-03", to: "2026-09-03",
+      model: "semantic_model_partner_daily", from: "2026-09-03", to: "2026-09-03",
     });
     expect(result.ok).toBe(true);
     expect(persistMock).toHaveBeenCalledTimes(1);
-    expect(persistMock.mock.calls[0]![0].id).toBe("semantic_model_adjust_daily");
+    expect(persistMock.mock.calls[0]![0].id).toBe("semantic_model_partner_daily");
     // 落库收到的是上游 slug 原始行（映射由 ingest 模块内部完成）
     expect(persistMock.mock.calls[0]![1][0]).toMatchObject({ day: "2026-09-03", network: "web", register_events: 42 });
-    expect(result.notes.join(" ")).toContain("已分解落库 1 行至 data.adjust_daily_metrics");
+    expect(result.notes.join(" ")).toContain("已分解落库 1 行至 data.partner_daily_metrics");
   });
 
   it("filter：命中查询缓存（fresh）不触发分解落库（数据首次 miss 时已落过）", async () => {
@@ -465,7 +466,7 @@ describe("统一取数分流层（API 源自动本地缓存+API 直查，PG 源�
       elapsedMs: 5, truncated: false, fromCache: true, cacheState: "fresh",
     } as never);
     const result = await runOperator("filter", {
-      model: "semantic_model_adjust_daily", from: "2026-09-03", to: "2026-09-03",
+      model: "semantic_model_partner_daily", from: "2026-09-03", to: "2026-09-03",
     });
     expect(result.ok).toBe(true);
     expect(persistMock).not.toHaveBeenCalled();
@@ -478,26 +479,10 @@ describe("统一取数分流层（API 源自动本地缓存+API 直查，PG 源�
       elapsedMs: 400, truncated: true, fromCache: false, cacheState: "miss",
     } as never);
     const result = await runOperator("filter", {
-      model: "semantic_model_adjust_daily", from: "2026-09-03", to: "2026-09-03",
+      model: "semantic_model_partner_daily", from: "2026-09-03", to: "2026-09-03",
     });
     expect(result.ok).toBe(true);
     expect(persistMock).not.toHaveBeenCalled();
-  });
-
-  it("filter：数据落地开关关闭（默认）时 Adjust 源 miss 全维度响应也不分解落库，取数不受影响", async () => {
-    envMock.ADJUST_QUERY_CACHE_ENABLED = false;
-    cachedRestRequestMock.mockResolvedValue({
-      status: 200, contentType: "text/csv",
-      body: "network,country_code,day,installs,register_events,firstdeposit_events\nweb,us,2026-09-03,100,42,7\n",
-      elapsedMs: 400, truncated: false, fromCache: false, cacheState: "miss",
-    } as never);
-    const result = await runOperator("filter", {
-      model: "semantic_model_adjust_daily", from: "2026-09-03", to: "2026-09-03",
-    });
-    expect(result.ok).toBe(true);
-    expect(result.rows[0]).toMatchObject({ network: "web", installs: 100 });
-    expect(persistMock).not.toHaveBeenCalled();
-    expect(result.notes.join(" ")).not.toContain("已分解落库");
   });
 
   // ─── timeseries/anomaly 统一分流（API 源指标不触达本地落库表） ─────────────
@@ -523,7 +508,7 @@ describe("统一取数分流层（API 源自动本地缓存+API 直查，PG 源�
     expect(request.params?.["dimensions"]).toBe("day");        // 时间维度自动用上游 slug
     expect(request.params?.["metrics"]).toBe("installs");
     expect(request.params?.["date_period"]).toBe("2026-09-01:2026-09-03");
-    expect(queryMock).not.toHaveBeenCalled();                  // 未走本地 adjust_daily_metrics
+    expect(queryMock).not.toHaveBeenCalled();                  // 未走本地 partner_daily_metrics
     expect(persistMock).not.toHaveBeenCalled();                // 单维度日序列不触发分解落库
     expect(result.columns).toEqual(["period", "value", "mom_pct", "yoy_pct"]);
     expect(result.rows[0]).toEqual({ period: "2026-09-01", value: 100, mom_pct: null, yoy_pct: null });
@@ -551,22 +536,6 @@ describe("统一取数分流层（API 源自动本地缓存+API 直查，PG 源�
     expect(result.notes.join(" ")).toContain("检出 1 个异常日");
   });
 
-  it("timeseries：路由与数据落地开关无关——开关关闭时 Adjust 指标仍经 API 直查，不查本地表、不落库", async () => {
-    envMock.ADJUST_QUERY_CACHE_ENABLED = false;
-    cachedRestRequestMock.mockResolvedValue({
-      status: 200, contentType: "application/json",
-      body: { rows: DAILY_JSON_ROWS },
-      elapsedMs: 300, truncated: false, fromCache: false, cacheState: "miss",
-    } as never);
-    const result = await runOperator("timeseries", {
-      metric: "installs", granularity: "day", from: "2026-09-01", to: "2026-09-03",
-    });
-    expect(result.ok).toBe(true);
-    expect(cachedRestRequestMock).toHaveBeenCalledTimes(1);
-    expect(queryMock).not.toHaveBeenCalled();
-    expect(persistMock).not.toHaveBeenCalled();
-  });
-
   // ─── aggregate 扩维落库与自动回退 ────────────────────────────────────
 
   const EXPANDED_CSV =
@@ -589,7 +558,7 @@ describe("统一取数分流层（API 源自动本地缓存+API 直查，PG 源�
       { network: "gadmobe-apk", register_cnt: 7 },
     ]);
     expect(persistMock).toHaveBeenCalledTimes(1);
-    expect(result.notes.join(" ")).toContain("已分解落库 730 行至 data.adjust_daily_metrics");
+    expect(result.notes.join(" ")).toContain("已分解落库 730 行至 data.partner_daily_metrics");
   });
 
   it("aggregate：扩维响应截断（超过放宽后的上限）→ 自动回退单维度请求，不落库、输出同旧行为", async () => {
@@ -707,8 +676,8 @@ describe("统一取数分流层（API 源自动本地缓存+API 直查，PG 源�
 describe("本地 SQL 通路开关（ASK_LOCAL_SQL_ENABLED）", () => {
   beforeEach(() => {
     envMock.ADJUST_QUERY_CACHE_ENABLED = true;
-    listAllModelsMock.mockResolvedValue([...DEMO_SEMANTIC_MODELS, ADJUST_MODEL] as never);
-    listDataSourcesMock.mockResolvedValue([ADJUST_SOURCE]);
+    listAllModelsMock.mockResolvedValue([...DEMO_SEMANTIC_MODELS, PARTNER_MODEL] as never);
+    listDataSourcesMock.mockResolvedValue([PARTNER_SOURCE]);
     cachedRestRequestMock.mockReset();
     queryMock.mockReset();
   });
@@ -775,7 +744,7 @@ const GADS_SOURCE = {
 describe("Google Ads 本地落地表分流（白名单豁免 ASK_LOCAL_SQL_ENABLED）", () => {
   beforeEach(() => {
     envMock.ASK_LOCAL_SQL_ENABLED = false;
-    // 贴近生产：与内置模型共存（clicks 与 Adjust 同名 → 目录生成表名限定 key）
+    // 贴近生产：与内置模型共存（clicks 与内置渠道模型同名 → 目录生成表名限定 key）
     listAllModelsMock.mockResolvedValue([...DEMO_SEMANTIC_MODELS, GADS_MODEL] as never);
     listDataSourcesMock.mockResolvedValue([GADS_SOURCE]);
     cachedRestRequestMock.mockReset();
@@ -828,5 +797,93 @@ describe("Google Ads 本地落地表分流（白名单豁免 ASK_LOCAL_SQL_ENABL
     expect(result.ok).toBe(false);
     expect(result.error).toContain("本地 SQL 查询已停用");
     expect(queryMock).not.toHaveBeenCalled();
+  });
+});
+
+// ─── Adjust 本地落地表：分流层不再解析为 API 直查 + 白名单豁免总开关（参考 Google Ads 改法） ───
+
+/** 与 scripts/sync-adjust-data.ts 挂载的 Adjust 语义模型同构（dataSourceId 关联 Adjust 官方域名源） */
+const ADJUST_LOCAL_MODEL: SemanticModelDef = {
+  id: "semantic_model_adjust_daily",
+  name: "Adjust 投放日指标",
+  schema: "data",
+  table: "adjust_daily_metrics",
+  timeColumn: "stat_date",
+  description: "",
+  dataSourceId: "data_source_adjust",
+  metrics: [
+    { id: "installs", name: "安装量", column: "installs", agg: "sum", description: "" },
+    { id: "register_cnt", name: "注册数", column: "register_cnt", agg: "sum", apiSlug: "register_events", description: "" },
+  ],
+  dimensions: [
+    { id: "network", name: "投放渠道", column: "network", description: "" },
+    { id: "campaign_network", name: "投放计划", column: "campaign_network", description: "" },
+    { id: "stat_date", name: "日期", column: "stat_date", apiSlug: "day", description: "" },
+  ],
+};
+
+const ADJUST_LOCAL_SOURCE = {
+  id: "data_source_adjust",
+  name: "Adjust 报告服务",
+  type: "api",
+  apiConfig: { endpoint: "https://rs.adjust.com/reports-service", protocol: "rest", authType: "bearer", authToken: "token" },
+  builtin: false,
+  status: "active",
+} as never;
+
+describe("Adjust 本地落地表分流（白名单豁免 ASK_LOCAL_SQL_ENABLED，API 直查路径已切断）", () => {
+  beforeEach(() => {
+    envMock.ASK_LOCAL_SQL_ENABLED = false;
+    envMock.ADJUST_QUERY_CACHE_ENABLED = false;
+    listAllModelsMock.mockResolvedValue([...DEMO_SEMANTIC_MODELS, ADJUST_LOCAL_MODEL] as never);
+    listDataSourcesMock.mockResolvedValue([ADJUST_LOCAL_SOURCE]);
+    cachedRestRequestMock.mockReset();
+    queryMock.mockReset();
+    persistMock.mockClear();
+  });
+  afterEach(() => {
+    envMock.ASK_LOCAL_SQL_ENABLED = true;
+    envMock.ADJUST_QUERY_CACHE_ENABLED = true;
+    listAllModelsMock.mockResolvedValue(DEMO_SEMANTIC_MODELS as never);
+    listDataSourcesMock.mockResolvedValue([]);
+  });
+
+  it("aggregate：Adjust 源不再解析为 API 直查，总开关关闭仍走本地 SQL（拼 options → 拼 SQL）", async () => {
+    queryMock.mockResolvedValue({
+      columns: ["network", "installs"], rows: [{ network: "web", installs: 100 }],
+      rowCount: 1, elapsedMs: 5, truncated: false,
+    } as never);
+    const result = await runOperator("aggregate", { metric: "installs", groupBy: "network", from: "2026-09-03", to: "2026-09-03" });
+    expect(result.ok).toBe(true);
+    expect(result.sql).toContain("FROM data.adjust_daily_metrics");
+    expect(result.sql).toContain(`"stat_date" >= '2026-09-03'`);
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    expect(cachedRestRequestMock).not.toHaveBeenCalled();
+    expect(persistMock).not.toHaveBeenCalled();
+  });
+
+  it("timeseries / filter / anomaly 同样豁免，不触达 API", async () => {
+    queryMock.mockResolvedValue({ columns: [], rows: [], rowCount: 0, elapsedMs: 5, truncated: false } as never);
+    const ts = await runOperator("timeseries", { metric: "installs", granularity: "day" });
+    expect(ts.ok).toBe(true);
+    const fl = await runOperator("filter", { model: "semantic_model_adjust_daily", from: "2026-09-01", to: "2026-09-03" });
+    expect(fl.ok).toBe(true);
+    expect(fl.sql).toContain("FROM data.adjust_daily_metrics");
+    const an = await runOperator("anomaly", { metric: "installs" });
+    expect(an.ok).toBe(true);
+    expect(queryMock).toHaveBeenCalledTimes(3);
+    expect(cachedRestRequestMock).not.toHaveBeenCalled();
+  });
+
+  it("与 ADJUST_QUERY_CACHE_ENABLED 无关：落地开关开启时也一律本地，不直连 API", async () => {
+    envMock.ADJUST_QUERY_CACHE_ENABLED = true;
+    queryMock.mockResolvedValue({
+      columns: ["network", "installs"], rows: [{ network: "web", installs: 100 }],
+      rowCount: 1, elapsedMs: 5, truncated: false,
+    } as never);
+    const result = await runOperator("aggregate", { metric: "installs", groupBy: "network" });
+    expect(result.ok).toBe(true);
+    expect(result.sql).toContain("FROM data.adjust_daily_metrics");
+    expect(cachedRestRequestMock).not.toHaveBeenCalled();
   });
 });

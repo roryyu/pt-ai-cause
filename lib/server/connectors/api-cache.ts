@@ -94,12 +94,6 @@ export function isAdjustEndpoint(endpoint: string): boolean {
   }
 }
 
-/** Adjust 报告终端（必传 date_period；/events、/filters-data 等辅助终端不需要） */
-const ADJUST_REPORT_PATHS = new Set(["csv_report", "report", "pivot_report", "parquet_report"]);
-export function isAdjustReportPath(path?: string): boolean {
-  return ADJUST_REPORT_PATHS.has((path ?? "").replace(/^\/+/, ""));
-}
-
 const ABS_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 /** Adjust 支持的逻辑日期（doc/Adjust官网API与MCP对接指南 §1.4） */
 const ADJUST_LOGICAL_PERIODS = new Set([
@@ -112,9 +106,10 @@ export type AdjustParamsResult =
   | { ok: false; error: string };
 
 /**
- * Adjust 报告终端参数纠正（纯函数）：query_api_source 自由填参时模型常混用
- * GA4/Google Ads 日期写法（缺 date_period、斜杠区间、last_30_days）。
- * 机械可纠正的直接纠正（fixes 留痕），不可纠正的本地拦截给提示，不发上游白耗 400。
+ * Adjust 报告终端参数纠正（纯函数）：自由填参时模型常混用 GA4/Google Ads 日期写法
+ * （缺 date_period、斜杠区间、last_30_days）。机械可纠正的直接纠正（fixes 留痕），
+ * 不可纠正的本地拦截给提示，不发上游白耗 400。
+ * Agent 侧已切本地落地表不再调用，保留供同步/MCP 等直连链路复用。
  */
 export function normalizeAdjustReportParams(input: Record<string, string>): AdjustParamsResult {
   const params = { ...input };

@@ -292,6 +292,20 @@ describe("缓存、诊断与工作流集成", () => {
     expect(summary).toContain("data.google_ads_daily_metrics");
     expect(summary).toContain("不再经 query_api_source 直查");
   });
+  it("用户选择「使用Google Ads Api」：direct 模式放行直查，仍强制 POST 操作模板", async () => {
+    const context = createRunContext({ questionId: "ads-direct", question: "列出 campaign", apiMode: "google_ads", sink: () => undefined });
+    const tool = createApiSourceTool(context, [source], { direct: true });
+    const output = JSON.parse(String(await tool.invoke({ sourceId: source.id, method: "POST", path: "campaigns", body: "{}" })));
+    expect(output).toMatchObject({ status: 200, operation: "campaigns", outcome: "success" });
+    expect(output.rows[0]).toMatchObject({ id: "42", name: "示例活动" });
+    expect(sdk.request).toHaveBeenCalled();
+
+    const rejected = JSON.parse(String(await tool.invoke({ sourceId: source.id, method: "GET", path: "accounts" })));
+    expect(rejected.error).toContain('method="POST"');
+    const summary = externalSourcesSummary([source], { direct: true });
+    expect(summary).toContain("官方 API 直查");
+    expect(summary).not.toContain("data.google_ads_daily_metrics");
+  });
 });
 
 describe("明确日期实绩回执", () => {

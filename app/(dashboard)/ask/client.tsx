@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { apiFetch } from "@/lib/api-fetch";
 import { useAgentStream } from "@/hooks/use-agent-stream";
 import type { AgentStreamState, ChartSpec, Citation, TablePayload } from "@/lib/agent-events";
+import { API_QUERY_MODE_LABELS, type ApiQueryMode } from "@/lib/agent-events";
 import { AgentTimeline, CitationList } from "@/components/agent/AgentTimeline";
 import { DataTable } from "@/components/data/DataTable";
 import { AddToCanvasDialog } from "@/components/canvas/AddToCanvasDialog";
@@ -81,6 +82,8 @@ export function AskClient({ initialQuestionId }: { initialQuestionId?: string })
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [input, setInput] = useState("");
+  /** 本轮取数方式：none 保持默认链路；google_ads / adjust 只直查对应官方 API */
+  const [apiMode, setApiMode] = useState<ApiQueryMode>("none");
   const [error, setError] = useState("");
   const [currentQuestionId, setCurrentQuestionId] = useState<string | null>(null);
   const [currentQuestion, setCurrentQuestion] = useState<string>("");
@@ -164,6 +167,7 @@ export function AskClient({ initialQuestionId }: { initialQuestionId?: string })
         "/api/v1/ask",
         {
           question: trimmed,
+          ...(apiMode !== "none" ? { apiMode } : {}),
           ...(currentQuestionId ? { parentQuestionId: currentQuestionId } : {}),
         },
         (final) => {
@@ -178,7 +182,7 @@ export function AskClient({ initialQuestionId }: { initialQuestionId?: string })
     } finally {
       inputRef.current?.focus();
     }
-  }, [input, streaming, start, currentQuestionId, currentQuestion, loadHistory, viewing, state]);
+  }, [input, streaming, start, currentQuestionId, currentQuestion, loadHistory, viewing, state, apiMode]);
 
   // 收到 meta 事件拿到真实 questionId 后，刷新列表以替换占位记录
   useEffect(() => {
@@ -510,6 +514,47 @@ export function AskClient({ initialQuestionId }: { initialQuestionId?: string })
 
         {/* 输入区 */}
         <div className="border-t px-4 py-3" style={{ borderColor: "var(--line)" }}>
+          {/* 取数方式：默认走既有链路；选 Google Ads / Adjust 时本轮只直查对应官方 API */}
+          <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <label
+              htmlFor="ask-api-mode"
+              className="flex shrink-0 items-center gap-1.5 text-xs"
+              style={{ color: "var(--muted)" }}
+            >
+              <Database size={12} /> 取数方式
+            </label>
+            <div className="relative shrink-0">
+              <select
+                id="ask-api-mode"
+                value={apiMode}
+                onChange={(e) => setApiMode(e.target.value as ApiQueryMode)}
+                disabled={streaming}
+                className={cn(
+                  "appearance-none rounded-[8px] border py-1 pl-2.5 pr-7 text-xs outline-none transition-colors",
+                  "focus:border-[var(--purple)] disabled:cursor-not-allowed disabled:opacity-60",
+                )}
+                style={{
+                  borderColor: apiMode === "none" ? "var(--line)" : "var(--purple)",
+                  background: apiMode === "none" ? "var(--paper)" : "var(--purple-pale)",
+                  color: apiMode === "none" ? "var(--ink)" : "var(--purple)",
+                }}
+              >
+                <option value="none">{API_QUERY_MODE_LABELS.none}</option>
+                <option value="google_ads">{API_QUERY_MODE_LABELS.google_ads}</option>
+                <option value="adjust">{API_QUERY_MODE_LABELS.adjust}</option>
+              </select>
+              <ChevronDown
+                size={12}
+                className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2"
+                style={{ color: apiMode === "none" ? "var(--muted)" : "var(--purple)" }}
+              />
+            </div>
+            {apiMode !== "none" && (
+              <span className="text-xs" style={{ color: "var(--muted)" }}>
+                本轮仅直查 {apiMode === "google_ads" ? "Google Ads" : "Adjust"} API，不查本地表与其他来源
+              </span>
+            )}
+          </div>
           <div
             className="flex items-end gap-2 rounded-[10px] border px-3 py-2 transition-colors focus-within:border-[var(--purple)]"
             style={{ borderColor: "var(--line)", background: "var(--paper)" }}

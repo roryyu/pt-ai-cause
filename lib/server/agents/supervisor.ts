@@ -1,10 +1,10 @@
 import { StateGraph, START, END, Annotation } from "@langchain/langgraph";
 import { chatCompletion, chatCompletionStream, getDefaultModel } from "@/lib/server/model-gateway";
-import type { AgentEvent, AgentRunContext } from "./events";
+import type { AgentEvent, AgentRunContext, ApiQueryMode } from "./events";
 import { createRunContext, nextStepId } from "./events";
 import { runDataAnalystWorker, runResearchWorker } from "./workers";
 import { extractCitationNos, renumberCitations, remapCitationText } from "@/lib/server/research-graph/review";
-import { ROUTING_PROMPT, DIRECT_ANSWER_PROMPT, CRITIC_PROMPT, SYNTHESIZER_PROMPT, currentTimeContextBlock } from "./prompts";
+import { ROUTING_PROMPT, DIRECT_ANSWER_PROMPT, CRITIC_PROMPT, SYNTHESIZER_PROMPT, currentTimeContextBlock, apiDirectSynthesizerBlock } from "./prompts";
 import { extractStructuredRows } from "./structured-output";
 import type { ResponseSchemaSpec } from "./response-schema";
 
@@ -67,6 +67,17 @@ async function supervisorNode(state: WorkflowStateType): Promise<Partial<Workflo
 
   let route: "direct" | "data_analysis" | "research" = "direct";
   let reason = "";
+  // 用户已显式指定直查某个 API：取数方式确定，跳过 LLM 路由（避免被判成 direct/research 而绕过直查）
+  if (ctx.apiMode !== "none") {
+    route = "data_analysis";
+    reason = `用户选择「${ctx.apiMode === "google_ads" ? "使用Google Ads Api" : "使用Adjust Api"}」，直查该 API`;
+    ctx.route = route;
+    ctx.sink({
+      type: "step", stepId, agent: "supervisor",
+      label: `路由决策：${routeLabel(route)}`, status: "done", detail: reason,
+    });
+    return { route };
+  }
   try {
     const raw = await chatCompletion(
       [
@@ -138,7 +149,12 @@ async function directAnswerNode(state: WorkflowStateType): Promise<Partial<Workf
 /** 数据分析节点 */
 async function dataAnalystNode(state: WorkflowStateType): Promise<Partial<WorkflowStateType>> {
   const ctx = state.ctx;
-  ctx.sink({ type: "phase", phase: "data_analysis", label: "数据分析（NL2SQL + 可视化）" });
+  ctx.sink({
+    type: "phase", phase: "data_analysis",
+    label: ctx.apiMode === "none"
+      ? "数据分析（NL2SQL + 可视化）"
+      : `数据分析（${ctx.apiMode === "google_ads" ? "Google Ads" : "Adjust"} API 直查）`,
+  });
   const summary = await runDataAnalystWorker(ctx);
   return { dataSummary: summary };
 }
@@ -273,7 +289,7 @@ ${sections.join("\n\n")}`;
   try {
     for await (const chunk of chatCompletionStream(
       [
-        { role: "system", content: `${SYNTHESIZER_PROMPT}\n\n${currentTimeContextBlock()}` },
+        { role: "system", content: `${ctx.apiMode === "none" ? "" : apiDirectSynthesizerBlock(ctx.apiMode)}${SYNTHESIZER_PROMPT}\n\n${currentTimeContextBlock()}` },
         { role: "user", content: userContent },
       ],
       // 多计划 × 多天的明细报告 + 缺口分析实测可超 4096 输出 token，
@@ -330,6 +346,8 @@ function getWorkflow() {
 export interface RunWorkflowOptions {
   questionId: string;
   question: string;
+  /** 取数方式：缺省 none（默认链路）；google_ads / adjust 为只直查对应官方 API */
+  apiMode?: ApiQueryMode;
   history?: Array<{ role: "user" | "assistant"; content: string }>;
   sink: (event: AgentEvent) => void;
   /** 结构化返回契约（doc/periodic.md P0）：传入后从原始查询表格抽取扁平行数组，随结果返回 */
@@ -359,6 +377,7 @@ export async function runAgentWorkflow(options: RunWorkflowOptions): Promise<Wor
   const ctx = createRunContext({
     questionId: options.questionId,
     question: options.question,
+    apiMode: options.apiMode,
     history: options.history,
     sink: options.sink,
   });

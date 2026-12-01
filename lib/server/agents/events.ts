@@ -5,6 +5,10 @@
  * meta → phase → step → tool_call/tool_result → table/chart → chunk → done
  */
 
+import type { ApiQueryMode } from "@/lib/agent-events";
+
+export type { ApiQueryMode };
+
 /** 图表规格（Agent 生成 → 前端 Recharts 渲染） */
 export interface ChartSpec {
   type: "bar" | "line" | "area" | "pie" | "radar" | "composed";
@@ -61,6 +65,8 @@ export type EventSink = (event: AgentEvent) => void;
 export interface AgentRunContext {
   questionId: string;
   question: string;
+  /** 本轮取数方式：none 走默认链路；google_ads / adjust 只直查对应官方 API */
+  apiMode: ApiQueryMode;
   /** 历史对话（多轮追问） */
   history: Array<{ role: "user" | "assistant"; content: string }>;
   sink: EventSink;
@@ -94,12 +100,14 @@ export interface AgentRunContext {
 export function createRunContext(params: {
   questionId: string;
   question: string;
+  apiMode?: ApiQueryMode;
   history?: Array<{ role: "user" | "assistant"; content: string }>;
   sink: EventSink;
 }): AgentRunContext {
   return {
     questionId: params.questionId,
     question: params.question,
+    apiMode: params.apiMode ?? "none",
     history: params.history ?? [],
     sink: params.sink,
     dataFindings: { sql: [], tables: [], charts: [] },

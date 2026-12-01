@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// sql_query 护栏测试：数据落地开关关闭的 Adjust 本地表禁止本地查询，须指路 run_operator 直连 API。
+// sql_query 护栏测试：Adjust 已切本地落地表（白名单），本地查询放行；受限模式仅开放白名单表。
 // 隔离 DB/环境，并 stub tools.ts 引入的重型连接器（仅 createSqlQueryTool 被测，其余只需可导入）。
 const envMock = vi.hoisted(() => ({
   DATABASE_URL: "postgresql://localhost:5432/test?schema=cause",
@@ -90,31 +90,19 @@ beforeEach(() => {
   introspectMock.mockResolvedValue([]);
 });
 
-describe("sql_query 护栏（Adjust 数据落地开关关闭）", () => {
-  it("拦截对 adjust_daily_metrics 的本地查询，指路 run_operator，且不执行 SQL", async () => {
+describe("sql_query 本地放行（Adjust 已切本地落地表）", () => {
+  it("adjust_daily_metrics 本地查询放行，不再受 ADJUST_QUERY_CACHE_ENABLED 门控", async () => {
     const ctx = makeCtx();
     const out = await createSqlQueryTool(ctx).invoke({
       sql: "SELECT campaign_network, SUM(clicks) FROM data.adjust_daily_metrics WHERE campaign_network ILIKE '%xc%' GROUP BY 1",
     });
     const parsed = JSON.parse(out as string);
-    expect(parsed.error).toContain("run_operator");
-    expect(parsed.error).toContain("campaign_network");
-    expect(queryMock).not.toHaveBeenCalled();
-    expect(ctx.dataFindings.sql).toHaveLength(0);
-  });
-
-  it("开关开启时不拦截，正常执行本地 SQL", async () => {
-    envMock.ADJUST_QUERY_CACHE_ENABLED = true;
-    const ctx = makeCtx();
-    const out = await createSqlQueryTool(ctx).invoke({
-      sql: "SELECT SUM(clicks) FROM data.adjust_daily_metrics",
-    });
-    const parsed = JSON.parse(out as string);
     expect(parsed.error).toBeUndefined();
     expect(queryMock).toHaveBeenCalledTimes(1);
+    expect(ctx.dataFindings.sql).toHaveLength(1);
   });
 
-  it("开关关闭但查询本地 BI 表（非 Adjust）不受影响", async () => {
+  it("查询本地 BI 表（非 Adjust）不受影响", async () => {
     const ctx = makeCtx();
     const out = await createSqlQueryTool(ctx).invoke({
       sql: "SELECT SUM(clicks) FROM data.channel_daily_metrics",
@@ -130,6 +118,7 @@ describe("sql_query 受限模式（ASK_LOCAL_SQL_ENABLED=false，仅白名单表
     envMock.ASK_LOCAL_SQL_ENABLED = false;
     introspectMock.mockResolvedValue([
       { table: "google_ads_daily_metrics", columns: [{ name: "clicks", dataType: "bigint" }] },
+      { table: "adjust_daily_metrics", columns: [{ name: "clicks", dataType: "bigint" }] },
       { table: "channel_daily_metrics", columns: [{ name: "clicks", dataType: "bigint" }] },
     ] as never);
   });
@@ -138,6 +127,17 @@ describe("sql_query 受限模式（ASK_LOCAL_SQL_ENABLED=false，仅白名单表
     const ctx = makeCtx();
     const out = await createSqlQueryTool(ctx).invoke({
       sql: "SELECT stat_date, SUM(clicks) AS clicks FROM data.google_ads_daily_metrics GROUP BY 1 ORDER BY 1",
+    });
+    const parsed = JSON.parse(out as string);
+    expect(parsed.error).toBeUndefined();
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    expect(ctx.dataFindings.sql).toHaveLength(1);
+  });
+
+  it("白名单表 adjust_daily_metrics 同样放行（与落地开关无关）", async () => {
+    const ctx = makeCtx();
+    const out = await createSqlQueryTool(ctx).invoke({
+      sql: "SELECT stat_date, SUM(installs) AS installs FROM data.adjust_daily_metrics GROUP BY 1 ORDER BY 1",
     });
     const parsed = JSON.parse(out as string);
     expect(parsed.error).toBeUndefined();
@@ -181,7 +181,7 @@ describe("sql_query 受限模式（ASK_LOCAL_SQL_ENABLED=false，仅白名单表
   it("inspect_schema 受限模式仅暴露白名单表，其他表不可见", async () => {
     const ctx = makeCtx();
     const overview = JSON.parse(await createInspectSchemaTool(ctx).invoke({}) as string);
-    expect(overview.map((t: { table: string }) => t.table)).toEqual(["google_ads_daily_metrics"]);
+    expect(overview.map((t: { table: string }) => t.table)).toEqual(["google_ads_daily_metrics", "adjust_daily_metrics"]);
     const denied = JSON.parse(await createInspectSchemaTool(ctx).invoke({ table: "channel_daily_metrics" }) as string);
     expect(denied.error).toContain("不可查询");
     const allowed = JSON.parse(await createInspectSchemaTool(ctx).invoke({ table: "google_ads_daily_metrics" }) as string);

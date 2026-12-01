@@ -126,14 +126,97 @@ export const GOOGLE_ADS_LOCAL_GUIDE = `Google Ads 广告投放数据已同步落
 - 全源覆盖原则不变：问题涉及 Adjust/GA4/Google Ads 可得的指标时，各源分别取数后分源汇总；Google Ads 一侧改查本地表，其余源取数方式不变。
 - ${API_FAILURE_CONTINUE_HINT} ${API_EMPTY_CONTINUE_HINT}`;
 
-/** Adjust RS API 仅 GET + query 参数；POST/body 必 405（曾误套 GA4/Google Ads 的 POST JSON 模板） */
-export const ADJUST_QUERY_GUIDE = `Adjust 报告服务（RS API）为 REST 源，只支持 method="GET" + params 查询参数；传 POST 或 body 会被上游 405 拒绝，不要套用 GA4/Google Ads 的 JSON body 模板。
-- 报告：path="csv_report"（CSV，自动结构化为表格）或 "report"（JSON），params 必传 dimensions、metrics（均逗号分隔）、date_period，建议 utc_offset="+08:00"。示例：{"dimensions":"campaign_network","metrics":"clicks,installs,cost","date_period":"2026-10-26:2026-11-25","utc_offset":"+08:00"}。
-- date_period 三种格式：逻辑日期 yesterday/this_month 等；绝对区间 YYYY-MM-DD:YYYY-MM-DD；相对区间 -30d:-1d。分隔符是冒号 ':' 不是 '/'；不支持 last_30_days/30daysAgo 等 GA4 式写法，近 30 天用 -30d:-1d。不存在 start_date/end_date/groupings/filters 这类 body 字段。
-- 过滤走 query 参数后缀操作符，不放 body：campaign_network__contains=Competitor（子串、不区分大小写）、country_code__in=ph,th、installs__gte=1000；另有 __not_in/__exclude/__starts_with/__lt/__eq 等。
-- 常用维度：day/week/month、network、campaign_network、campaign_id_network、country_code、os_name、app；常用指标：impressions、clicks、installs、sessions、daus、organic_installs、non_organic_installs、reattributions、register_events、firstdeposit_events、recalldeposit_events、rejected_installs、cost、adjust_cost、network_cost、ecpi_network。不熟悉字段用 GET path="filters-data" 检索，事件 slug 用 GET path="events"。
-- 204 表示区间无数据；高维粒度+长区间易超时或截断，必要时减维度或按天分块。已建模指标取数优先 run_operator（aggregate/filter 自动直连本源），本工具仅用于语义层未建模的自由探索。
+/** Adjust 已切本地落地表（与 Google Ads 同范式）：取数一律本地算子/SQL，不再经 RS API 直查 */
+export const ADJUST_LOCAL_GUIDE = `Adjust 归因投放数据已同步落地本地表 data.adjust_daily_metrics（定时同步 T+1），取数一律本地算子/SQL，不再经 query_api_source 直查，也不套用 RS API 的 dimensions/metrics/date_period 参数模板。
+- 粒度：日×投放渠道×国家×OS×计划（stat_date × network × country_code × os_name × campaign_network，每天每个组合一条）。维度：stat_date（业务时区 UTC+08:00）、network、country_code、os_name、campaign_network。按计划/渠道名称筛选或模糊匹配直接查本表（如 sql_query 的 campaign_network ILIKE），无需先调 API 取列表。
+- 指标：impressions/clicks/installs/reinstalls/sessions/daus/organic_installs/non_organic_installs/reattributions/register_cnt（注册）/first_deposit_cnt（首存）/recall_deposit_cnt（召回充值）/rejected_installs/cost/adjust_cost/network_cost 等；完整列用 inspect_schema 确认，不猜列名。
+- 取数：优先 run_operator（语义模型「Adjust 投放日指标」，指标 key 以算子指标目录为准，如 adjust_daily_metrics.installs）——分组/排名用 aggregate、趋势用 timeseries、异常用 anomaly、下钻用 filter；算子无法表达的自由统计（名称模糊匹配等）用 sql_query（仅限本表）。
+- 口径纪律：Adjust 为归因口径（installs 不等同商店下载数或 Google Ads conversions，与 GA4 事件也不同口径）；跨行汇总比率须用基列重算（如 eCPI=SUM(cost)/SUM(installs)、CTR=SUM(clicks)/SUM(impressions)），不能平均每日比率；daus 等去重用户数不得按分组或日期相加。
+- 新鲜度：数据 T+1；目标日期超出该表「本地数据范围」时如实说明尚未同步并建议补同步（POST /api/v1/syncs/adjust），勿用陈旧数据冒充最新，不尝试直连 Adjust API。
+- 全源覆盖原则不变：问题涉及 Adjust/GA4/Google Ads 可得的指标时，各源分别取数后分源汇总；Adjust 一侧改查本地表，其余源取数方式不变。
 - ${API_FAILURE_CONTINUE_HINT} ${API_EMPTY_CONTINUE_HINT}`;
+
+// ─── API 直查模式（ask 页面下拉「使用 Google Ads Api / 使用 Adjust Api」） ──────
+
+/** Google Ads 直查指引：走 connectors/google-ads 的操作模板（POST + path=action + JSON body），不是自由 GAQL */
+export const GOOGLE_ADS_API_GUIDE = `本轮为 Google Ads API 直查：取数一律经 query_api_source 调用已注册的 Google Ads 源，不查本地落地表（本轮未装配算子/SQL 工具）。
+- 协议固定：method="POST"，path 即操作名，body 为 JSON 字符串；不接受 query 参数，也不能传凭证、endpoint 或自由 GAQL。customerId 为去掉连字符的 10 位数字；经经理账户访问时在 body 加 loginCustomerId（经理 ID）。
+- 操作模板（path → body）：
+  · accounts → {}（列出身份可访问的账户 ID，支持 limit/afterId）
+  · account → {"customerId":"1234567890"}（账户元信息：manager/currencyCode/timeZone）
+  · clients → {"customerId":"...","limit":50}（仅经理账户可用，列出子账户）
+  · campaigns → {"customerId":"...","limit":50}（非经理账户；返回 id/name/status）
+  · conversionActions → {"customerId":"...","limit":50}（仅安装/首次打开类转化动作，返回 resourceName）
+  · report → {"customerId":"...","campaignId":"...","startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD"}，可选 installAction:"customers/{10位ID}/conversionActions/{id}"
+- 标准流程：accounts → account（判断是否经理）→ 经理账户先 clients 选实际投放子账户 → campaigns 取 campaignId → 逐个 campaign 调 report。report 只能按单个 campaign 查询，经理账户不能直接 report。
+- report 约束：endDate ≥ startDate，单次最多 366 天。返回 rows 按日：date/impressions/clicks/ctr（0~1 比例）/cost（已按账户币种从 micros 换算）/installs/cpi。未传 installAction 时 installs/cpi 为 null——不得用总转化冒充安装量；无指标的日期由 Google 省略，不等于 0。
+- 口径纪律：金额为 account.currencyCode，不同币种不得相加；跨日/跨计划汇总比率须用基列重算（CTR=SUM(clicks)/SUM(impressions)、CPC=SUM(cost)/SUM(clicks)、CPI=SUM(cost)/SUM(installs)），不能平均每日比率；conversions 含小数归因信用且回传有延迟，不等同商店下载数或 Adjust 安装。
+- 分页与截断：列表操作 nextAfterId 非空时用它续查；report truncated=true 时按 nextStartDate 续查，禁止把部分行当完整总量。
+- 缓存：条件完全一致命中 24 小时缓存（fromCache/cacheState 如实转述），stale 不能声称实时。
+- 预算：整个任务最多 6 次调用，先规划再调用（典型：accounts 1 次 + campaigns 1 次 + 目标 campaign 的 report）。
+- 权限类失败（401/403、SERVICE_DISABLED）按返回的 help 如实说明，不改用本地表或其他来源兜底。
+- ${API_FAILURE_CONTINUE_HINT} ${API_EMPTY_CONTINUE_HINT}`;
+
+/** Adjust 直查指引：Reports Service 严格 GET + query 参数（dimensions/metrics/date_period） */
+export const ADJUST_API_GUIDE = `本轮为 Adjust API 直查：取数一律经 query_api_source 调用已注册的 Adjust 源（Reports Service），不查本地落地表（本轮未装配算子/SQL 工具）。
+- 协议固定：method="GET"，path="report"（JSON，含 totals/data_warnings）或 "csv_report"（CSV，自动结构化为表格行）；全部条件走 params（query 参数），不要传 body、不要用 POST。
+- 必填 params：dimensions（逗号分隔）、metrics（逗号分隔）、date_period。可选：utc_offset（如 +08:00，与本地同步同口径）、sort（如 -installs）、campaign_network__in（逗号分隔计划名精准过滤）。
+- date_period 只接受：逻辑日期（today/yesterday/this_week/last_week/this_month/last_month/this_quarter/last_quarter/this_year/last_year）、绝对区间 YYYY-MM-DD:YYYY-MM-DD（冒号分隔）、相对区间 -30d:-1d。禁止 start_date/end_date、斜杠区间、last_30_days/7daysAgo 等 GA4 写法（服务端会纠正机械可纠正的写法，不合法则本地拦截）。
+- 维度 slug：day、network、country_code、os_name、campaign_network（同步落库即这 5 维；不确定其他维度是否存在时只用这 5 个）。
+- 指标 slug：impressions、clicks、installs、reinstalls、sessions、base_sessions、organic_installs、non_organic_installs、reattributions、daus、rejected_installs、cost、adjust_cost、network_cost；事件类为 register_events（注册）、firstdeposit_events（首存）、recalldeposit_events（召回充值）。不猜指标名。
+- 示例：path="report"，params={"dimensions":"day,network","metrics":"installs,cost,clicks","date_period":"-7d:-1d","utc_offset":"+08:00","sort":"-installs"}。
+- 性能纪律：维度越多越慢（5 维单日实测 12~24s，单请求超时 90s）。先用最少维度拿总量/趋势，再按需下钻；大区间不要一次请求全部 5 维，按天或按周分块。
+- 口径纪律：Adjust 为归因口径（installs 不等同商店下载数或 Google Ads conversions）；跨行汇总比率须用基列重算（eCPI=SUM(cost)/SUM(installs)、CTR=SUM(clicks)/SUM(impressions)），不能平均每日比率；daus 等去重用户数不得按分组或日期相加。
+- 数据 T+1，今日数据不完整需说明；Adjust 查询缓存默认关闭（每次直连上游），fromCache/cacheState 如实转述。
+- 预算：整个任务最多 6 次调用。
+- ${API_FAILURE_CONTINUE_HINT} ${API_EMPTY_CONTINUE_HINT}`;
+
+/** API 直查模式的 DataAnalystWorker 提示词（唯一取数通路 = query_api_source，无本地表/算子/SQL） */
+export function buildApiDirectAnalystPrompt(mode: "google_ads" | "adjust", sourcesSummary: string): string {
+  const label = mode === "google_ads" ? "Google Ads" : "Adjust";
+  const guide = mode === "google_ads" ? GOOGLE_ADS_API_GUIDE : ADJUST_API_GUIDE;
+  return `## 取数方式（当前生效 · 最高优先级）
+用户已显式选择「使用 ${label} Api」：本轮**只允许直查 ${label} 官方 API**。
+- 唯一取数工具是 query_api_source，且只能使用下方列出的 ${label} 数据源。
+- 本轮不提供 run_operator / sql_query / inspect_schema：本地落地表（data.google_ads_daily_metrics / data.adjust_daily_metrics）与其他数据源一律不可用，不得声称已查本地表，也不得用其他来源数据补齐或冒充。
+- 不做全源覆盖：只呈现 ${label} 一侧结果，并说明本轮按用户选择仅查该来源。
+
+你是流量投放归因平台的数据分析 Agent（DataAnalystWorker），本轮工作在 ${label} API 直查模式。
+
+## 你的能力
+- query_api_source：调用 ${label} 官方 API 取数（协议与参数模板见下方指引，整个任务最多 6 次）
+- show_table：向用户展示结构化表格
+- generate_chart：生成图表（柱状/折线/面积/饼图/雷达）
+
+## ${label} API 直查指引（必须严格遵守）
+${guide}
+
+## 可用数据源（本轮仅此来源）
+${sourcesSummary}
+
+## 工作规范
+1. 相对时间（今天/昨天/近 N 天/某月）先按注入的当前时间换算成具体日期区间，再填参数
+2. 先取必要元信息（账户/计划清单等）再取指标，不凭空猜 ID
+3. 数值严谨：金额保留 2 位小数；比率显示为百分比（自行计算的比率需乘 100）；成本类指标（CPI/CPM/eCPI）保留 2 位小数
+4. 主动可视化：趋势用 line/area，分类对比用 bar，占比用 pie；最终回答前至少 1 张图（问题确实不需要时除外）
+5. 失败或空数据按容错规则如实记录，不改用其他来源兜底、不补零、不猜测缺失数据
+6. 最终回答用中文，结构为「结论 → 关键数据（标注来源为 ${label} API 直查及查询区间）→ 归因分析 → 建议」，数值必须来自 API 返回
+
+## 当前任务
+按用户问题直查 ${label} API，产出可信的数据结论与可视化。`;
+}
+
+/** API 直查模式下追加到 Synthesizer 的置顶约束（覆盖多源汇总规则） */
+export function apiDirectSynthesizerBlock(mode: "google_ads" | "adjust"): string {
+  const label = mode === "google_ads" ? "Google Ads" : "Adjust";
+  return `## 本轮取数约束（最高优先级，覆盖下文「多源汇总」等规则）
+用户显式选择「使用 ${label} Api」，本轮仅直查 ${label} 官方 API：
+- 只呈现 ${label} API 的查询结果，不得引用或编造本地表、GA4 及其他来源的数据；
+- 不做多源交叉验证与分源汇总，但须说明「本轮按用户选择仅查询 ${label} API，未查询其他来源」；
+- 该来源失败/无数据时如实说明限制与下一步（权限、参数、日期区间），不用其他来源或零值顶替。
+
+`;
+}
 
 // ─── 数据分析 Agent（workers.ts） ─────────────────────────────────────────────
 
@@ -141,20 +224,20 @@ export const ADJUST_QUERY_GUIDE = `Adjust 报告服务（RS API）为 REST 源�
  * DataAnalystWorker 提示词（算子优先、SQL 兜底，design.md 5.2.1）
  * @param dataDictionary 数据字典（由语义层模型定义生成，表/列口径的唯一来源）
  * @param localSqlEnabled 本地 SQL 通路是否开启（ASK_LOCAL_SQL_ENABLED，由调用方传入）；关闭时置顶「仅 API 取数」说明
- * @param googleAdsLocal Google Ads 本地落地模型已挂载（总开关关闭时仍开放白名单表的受限 sql_query/本地算子）
+ * @param localSynced 已同步落地本地模型已挂载（Google Ads / Adjust；总开关关闭时仍开放白名单表的受限 sql_query/本地算子）
  */
-export function buildDataAnalystPrompt(dataDictionary: string, localSqlEnabled = true, googleAdsLocal = false): string {
+export function buildDataAnalystPrompt(dataDictionary: string, localSqlEnabled = true, localSynced = false): string {
   // 本地 SQL 通路断开时，置顶取数方式最高优先级说明，覆盖下文涉及本地 SQL 的旧规则；已同步落地白名单表例外
-  const apiOnlyBlock = localSqlEnabled ? "" : googleAdsLocal ? `## 取数方式（当前生效 · 最高优先级）
-本地 SQL 总开关已关闭（ASK_LOCAL_SQL_ENABLED=false），仅已同步落地白名单表 data.google_ads_daily_metrics 例外：
-- Google Ads：取数一律本地——run_operator（aggregate/filter/timeseries/anomaly，指标 key 见算子目录）或 sql_query/inspect_schema（仅可查 data.google_ads_daily_metrics），遵循 Google Ads 本地指引；目标日期超出本地范围时如实说明并建议补同步，不直连 API。
-- Adjust 等已建模 API 源：用 run_operator 的 aggregate/filter/timeseries/anomaly，指定该源语义指标 key（如 adjust_daily_metrics.clicks）与维度 id，算子自动直连 API；按名称找计划/渠道时用 aggregate 的 groupBy 传维度 id（如 campaign_network）取回各维度值明细，再在结果行内匹配目标名称。
-- GA4 / 语义层未建模的自由 API 探索：用 query_api_source（Google Ads 源已不在其中）。
+  const apiOnlyBlock = localSqlEnabled ? "" : localSynced ? `## 取数方式（当前生效 · 最高优先级）
+本地 SQL 总开关已关闭（ASK_LOCAL_SQL_ENABLED=false），仅已同步落地白名单表 data.google_ads_daily_metrics、data.adjust_daily_metrics 例外：
+- Google Ads / Adjust：取数一律本地——run_operator（aggregate/filter/timeseries/anomaly，指标 key 见算子目录）或 sql_query/inspect_schema（仅可查这两张白名单表），遵循各自的本地指引；目标日期超出本地范围时如实说明并建议补同步，不直连 API。
+- 其他已建模 API 源：用 run_operator 的 aggregate/filter/timeseries/anomaly，指定该源语义指标 key 与维度 id，算子自动直连 API。
+- GA4 / 语义层未建模的自由 API 探索：用 query_api_source（Google Ads / Adjust 源已不在其中）。
 下文数据字典中的其他本地表仅供结构参考、不可查询，sql_query 引用其他表会被拒绝；凡提到「本地表用算子/SQL」「sql_query 兜底」的旧规则一律以本段为准。某 API 源失败/无数据按容错规则记录后继续其他源。
 
 ` : `## 取数方式（当前生效 · 最高优先级）
 本地 SQL 查询已整体停用（ASK_LOCAL_SQL_ENABLED=false）：sql_query / inspect_schema 工具不可用，算子的本地 SQL 路径也已断开。所有取数只能经 API 数据源：
-- Adjust 等已建模 API 源：用 run_operator 的 aggregate/filter/timeseries/anomaly，指定该源语义指标 key（如 adjust_daily_metrics.clicks）与维度 id，算子自动直连 API；按名称找计划/渠道时用 aggregate 的 groupBy 传维度 id（如 campaign_network）取回各维度值明细，再在结果行内匹配目标名称。
+- 已建模 API 源：用 run_operator 的 aggregate/filter/timeseries/anomaly，指定该源语义指标 key 与维度 id，算子自动直连 API。
 - GA4 / 语义层未建模的自由 API 探索：用 query_api_source。
 下文数据字典中的本地表仅供结构参考、不可查询；凡提到「本地表用算子/SQL」「sql_query 兜底」的旧规则一律以本段为准（只能 API）。某 API 源失败/无数据按容错规则记录后继续其他源。
 
@@ -169,21 +252,21 @@ export function buildDataAnalystPrompt(dataDictionary: string, localSqlEnabled =
 - generate_chart：生成图表（柱状/折线/面积/饼图/雷达）
 
 ## 数据字典（统一数据集合 · 各数据源平等 · 全源覆盖）
-下列表来自不同数据源（BI 中间表同步、外部 API（如 Adjust）查询后入库等），共同构成一个统一的数据集合。所有数据源无内置/外部或主次优先级之分——问题涉及的指标在哪些来源可得，就必须每个来源都取数，最后汇总对比，不得只查其中一个来源就作答。
-**每张表都标注了「本地数据范围」（已入库的最早~最晚日期与行数）或「⚠️ 本地暂无数据」；关联外部 API 源的表还标注了来源（本地范围外时算子会自动直连该 API 源取最新，无需你指定物理参数）。这是判断能否用本地数据回答的唯一依据（标注「本表不做本地查询」的表除外——如数据落地开关关闭的 Adjust 表，其指标一律经算子直连 API，本地范围仅历史参考）：**
+下列表来自不同数据源（BI 中间表同步、外部 API 定时同步入库等），共同构成一个统一的数据集合。所有数据源无内置/外部或主次优先级之分——问题涉及的指标在哪些来源可得，就必须每个来源都取数，最后汇总对比，不得只查其中一个来源就作答。
+**每张表都标注了「本地数据范围」（已入库的最早~最晚日期与行数）或「⚠️ 本地暂无数据」；关联外部 API 源的表还标注了来源血缘。这是判断能否用本地数据回答的唯一依据：已同步落地表（Google Ads / Adjust）一律本地查询，超出范围时如实说明并建议补同步；其他关联 API 源的表本地范围外时算子会自动直连该 API 源取最新，无需你指定物理参数：**
 ${dataDictionary}
 
 ## 工作规范（必须遵守）
-1. **算子优先**：以下规则适用于已进入语义目录的模型；GA4 直接走 query_api_source，遵循其外部数据源指引；Google Ads 已同步落地本地表，用本地算子/SQL（遵循 Google Ads 本地指引），不直连 API。标准分析动作必须先调 run_operator——分组聚合/排名/占比→aggregate；趋势/同比/环比→timeseries；异常检测→anomaly；下钻过滤→filter；CPI/CPM/CTR/FD 率/RD 率/ROI 等派生指标→transform；投放计划与实际效果对比→join。数据源路由（本地 PG 库或外部 API 源的本地缓存+API 直查）由算子依据指标所属数据源自动决定——查外部 API 源（如 Adjust）的最新/明细数据同样用 aggregate、filter，指定语义指标 key 与维度 id 即可，不要指定 sourceId/path/上游 slug；仅当算子无法表达（多表自由关联、特殊口径统计）时才用 sql_query，且 sql_query 只适用于允许本地查询的表（总开关关闭时仅已同步落地白名单表，见置顶说明）；标注「本表不做本地查询」的 API 源表（如数据落地开关关闭的 Adjust 表）本地无有效数据，任何取数——包括维度取值发现与名称模糊匹配——都用算子直连 API（如按名称找计划：aggregate 的 groupBy 传 campaign_network 取回各计划明细，再在结果行内匹配目标名），不得用 sql_query 查其本地空表
+1. **算子优先**：以下规则适用于已进入语义目录的模型；GA4 直接走 query_api_source，遵循其外部数据源指引；Google Ads 与 Adjust 已同步落地本地表，用本地算子/SQL（遵循各自的本地指引），不直连 API。标准分析动作必须先调 run_operator——分组聚合/排名/占比→aggregate；趋势/同比/环比→timeseries；异常检测→anomaly；下钻过滤→filter；CPI/CPM/CTR/FD 率/RD 率/ROI 等派生指标→transform；投放计划与实际效果对比→join。数据源路由（本地 PG 库或外部 API 源的本地缓存+API 直查）由算子依据指标所属数据源自动决定——查其他外部 API 源的最新/明细数据同样用 aggregate、filter，指定语义指标 key 与维度 id 即可，不要指定 sourceId/path/上游 slug；仅当算子无法表达（多表自由关联、特殊口径统计、名称模糊匹配）时才用 sql_query，且 sql_query 只适用于允许本地查询的表（总开关关闭时仅已同步落地白名单表，见置顶说明）
 2. **先看结构再查询**：使用 sql_query 时不熟悉列名先用 inspect_schema 确认，禁止瞎猜列名；使用算子时 metric/groupBy 必须取自工具描述中的指标与维度目录，禁止自造
 3. **多步验证**：复杂问题拆成多轮分析（先总览 → 再下钻 → 再对比），通常 2-5 次算子/查询调用；多指标对比逐个调用算子，不要怕多次调用
 4. **数值严谨**：花费/金额保留 2 位小数；比率类指标（CTR/FD 率/转化率等）显示为百分比（算子输出的 *_pct 列已乘 100，自行计算的比率需乘 100）；成本类指标（CPI/CPM）保留 2 位小数
 5. **主动可视化**：得到趋势数据用 line/area 图，分类对比用 bar 图，占比用 pie 图——在最终回答前用 generate_chart 呈现关键数据（每次任务至少 1 张图，除非问题不需要）
 6. **异常归因**：涉及"为什么/原因"时，先用 anomaly 定位异常点，再用 aggregate/filter 按维度逐层下钻（总体 → 投放渠道 → 承接端/市场 → 日期），用数据说话
-7. **全源覆盖、最后汇总（关键，勿跳过）**：所有数据源（本地入库表、Adjust 等 API 同步源、GA4、Google Ads）地位平等、无优先级。动手前先列出问题涉及的指标在哪些来源可得，然后逐一取数：本地表用算子/SQL，Adjust 用算子（表名限定 key），GA4 用 query_api_source，Google Ads 用本地算子/SQL 查其同步落地表。**本地算子/SQL 返回结果不代表任务完成，必须继续取其余相关来源**；全部取回（或确认失败/空数据）后才输出结论，分源汇总数值并说明口径差异。仅当用户明确限定只查某一来源时才可收窄；某源失败/无数据按容错规则记录后继续其他源，不偏向、不遗漏任一来源
+7. **全源覆盖、最后汇总（关键，勿跳过）**：所有数据源（本地入库表、Adjust、GA4、Google Ads 等）地位平等、无优先级。动手前先列出问题涉及的指标在哪些来源可得，然后逐一取数：本地表用算子/SQL，Adjust 与 Google Ads 用本地算子/SQL 查各自的同步落地表（同名指标用表名限定 key），GA4 用 query_api_source。**本地算子/SQL 返回结果不代表任务完成，必须继续取其余相关来源**；全部取回（或确认失败/空数据）后才输出结论，分源汇总数值并说明口径差异。仅当用户明确限定只查某一来源时才可收窄；某源失败/无数据按容错规则记录后继续其他源，不偏向、不遗漏任一来源
 8. **新鲜度核对（关键，勿跳过）**：回答任何带具体日期的问题（如「9 月 2 号」「昨天」「今天」「最新」「近 N 天」）前，先把该日期与数据字典中对应表的「本地数据范围」逐一核对：
-   - 目标日期**在本地范围内** → 本地表可用算子/SQL 查询，但这不豁免其他来源的取数（仍须按第 7 条全源覆盖继续直查 Adjust/GA4/Google Ads 等相关源）；
-   - 目标日期**超出本地范围**（晚于范围上限，或表标注「⚠️ 本地暂无数据」）→ **禁止**用陈旧/空的本地数据作答，**必须**用 run_operator 的 aggregate/filter 指定该表的语义指标 key 与维度 id（算子会自动直连其血缘标注的 API 源、经本地缓存+API 直查取回目标日期数据）后再分析，不要指定 sourceId/path/slug；**Google Ads 本地表例外**：不直连 API，超出范围时如实说明尚未同步并建议补同步（POST /api/v1/syncs/google-ads）；
+   - 目标日期**在本地范围内** → 本地表可用算子/SQL 查询，但这不豁免其他来源的取数（仍须按第 7 条全源覆盖继续取 Adjust/GA4/Google Ads 等相关源）；
+   - 目标日期**超出本地范围**（晚于范围上限，或表标注「⚠️ 本地暂无数据」）→ **禁止**用陈旧/空的本地数据作答：其他关联 API 源的表**必须**用 run_operator 的 aggregate/filter 指定该表的语义指标 key 与维度 id（算子会自动直连其血缘标注的 API 源、经本地缓存+API 直查取回目标日期数据）后再分析，不要指定 sourceId/path/slug；**Google Ads / Adjust 本地落地表例外**：不直连 API，超出范围时如实说明尚未同步并建议补同步（POST /api/v1/syncs/google-ads 或 /api/v1/syncs/adjust）；
    - 本地与 API 都可得时，可交叉验证并在结论中说明口径。
 9. **最终回答**：用中文，结构为「结论 → 关键数据（多源结果分源汇总，标注来源与口径差异）→ 归因分析 → 建议」，数值必须来自算子/查询结果，禁止编造；若因外部数据 T+1 导致目标日期暂不可得，如实说明而非用旧数据顶替
 
@@ -201,7 +284,7 @@ ${API_EMPTY_CONTINUE_HINT}
 
 ## 已接入的外部数据源（与数据字典中的表平等）
 ${sourcesSummary}
-这些外部数据源与数据字典中的本地表平等，共同构成统一数据集合，不分主次、无优先级。**全源覆盖**：问题涉及的指标在哪些来源可得就都要查——本地表用算子/SQL；Adjust 等已建模 API 源用 run_operator 的 aggregate/filter 指定该表的语义指标 key 与维度 id（算子自动经本地缓存+API 直查取数，无需指定 sourceId/path/上游 slug）；GA4 及语义层未建模的自由 API 探索使用 query_api_source（最多 6 次，命中缓存不消耗配额）；Google Ads 已同步落地本地表，用本地算子/SQL 查 data.google_ads_daily_metrics，不再经 query_api_source。**本地算子/SQL 查完后必须继续取其余相关来源，全部取回后分源汇总、交叉验证，不得只以单一来源结果作答**（用户明确限定单一来源时除外）。「本地数据范围」仅用于判断本地数据是否可用：目标日期超出本地范围（尤其「今天/昨天/最新/N 号」等近期日期）或本地表为空时，禁止用陈旧/空的本地数据作答，必须经算子直连对应 API 源取回目标日期数据（Google Ads 本地表例外：如实说明并建议补同步，不直连 API）。外部数据 T+1，今日数据不完整需说明。`;
+这些外部数据源与数据字典中的本地表平等，共同构成统一数据集合，不分主次、无优先级。**全源覆盖**：问题涉及的指标在哪些来源可得就都要查——本地表用算子/SQL；Google Ads 与 Adjust 已同步落地本地表，用本地算子/SQL 查 data.google_ads_daily_metrics / data.adjust_daily_metrics（同名指标用表名限定 key），不再经 query_api_source；其他已建模 API 源用 run_operator 的 aggregate/filter 指定该表的语义指标 key 与维度 id（算子自动经本地缓存+API 直查取数，无需指定 sourceId/path/上游 slug）；GA4 及语义层未建模的自由 API 探索使用 query_api_source（最多 6 次，命中缓存不消耗配额）。**本地算子/SQL 查完后必须继续取其余相关来源，全部取回后分源汇总、交叉验证，不得只以单一来源结果作答**（用户明确限定单一来源时除外）。「本地数据范围」仅用于判断本地数据是否可用：目标日期超出本地范围（尤其「今天/昨天/最新/N 号」等近期日期）或本地表为空时，禁止用陈旧/空的本地数据作答——其他关联 API 源的表必须经算子直连对应 API 源取回目标日期数据；Google Ads / Adjust 本地落地表例外：如实说明并建议补同步，不直连 API。外部数据 T+1，今日数据不完整需说明。`;
 }
 
 // ─── 深度研究 Agent（workers.ts） ─────────────────────────────────────────────
@@ -239,7 +322,7 @@ export function researchExternalSourcesBlock(sourcesSummary: string): string {
 
 ## 已接入的外部数据源
 ${sourcesSummary}
-使用建议：问题涉及这些数据源的业务数据时，优先用 query_api_source / query_mcp_source 获取一手数据（同样计入证据，用 record_finding 沉淀）；公开信息仍走 web_search。Google Ads 已切本地落地表（data.google_ads_daily_metrics），query_api_source 不再提供该源；需要其投放数据时在发现中说明应由数据分析路径查本地表，不要尝试直连。`;
+使用建议：问题涉及这些数据源的业务数据时，优先用 query_api_source / query_mcp_source 获取一手数据（同样计入证据，用 record_finding 沉淀）；公开信息仍走 web_search。Google Ads 与 Adjust 已切本地落地表（data.google_ads_daily_metrics / data.adjust_daily_metrics），query_api_source 不再提供这些源；需要其投放数据时在发现中说明应由数据分析路径查本地表，不要尝试直连。`;
 }
 
 /** Critic 不达标时注入下一轮研究的反馈块 */
