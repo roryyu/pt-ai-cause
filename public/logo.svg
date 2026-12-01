@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 224 224" width="224" height="224">
+  <title>Cause · 放大镜</title>
+  <defs>
+    <linearGradient id="lens" x1="16%" y1="3%" x2="82%" y2="94%">
+      <stop stop-color="#B582FF"/>
+      <stop offset=".48" stop-color="#8147E3"/>
+      <stop offset="1" stop-color="#5827BA"/>
+    </linearGradient>
+    <linearGradient id="handle" x1="6%" y1="13%" x2="92%" y2="96%">
+      <stop stop-color="#A875F8"/>
+      <stop offset=".46" stop-color="#7D44D9"/>
+      <stop offset="1" stop-color="#5122AD"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="13%" y1="7%" x2="85%" y2="96%">
+      <stop stop-color="#FFF2A9"/>
+      <stop offset=".46" stop-color="#FFD244"/>
+      <stop offset="1" stop-color="#F2A51F"/>
+    </linearGradient>
+    <linearGradient id="highlight" x1="18%" y1="4%" x2="94%" y2="85%">
+      <stop stop-color="#F5DFFF" stop-opacity=".94"/>
+      <stop offset="1" stop-color="#D1AAFF" stop-opacity=".20"/>
+    </linearGradient>
+  </defs>
+  <path d="m135 135 51 51" fill="none" stroke="#47229B" stroke-width="39" stroke-linecap="round" transform="translate(0 4)"/>
+  <path d="m135 135 51 51" fill="none" stroke="url(#handle)" stroke-width="39" stroke-linecap="round"/>
+  <path d="m159 144 31 31" fill="none" stroke="url(#highlight)" stroke-width="3.4" stroke-linecap="round"/>
+  <circle cx="91" cy="91" r="56" fill="none" stroke="#4D239F" stroke-width="30" transform="translate(0 4)"/>
+  <circle cx="91" cy="91" r="56" fill="none" stroke="url(#lens)" stroke-width="30"/>
+  <path d="M34 82a58 58 0 0 1 72-46" fill="none" stroke="url(#highlight)" stroke-width="4.4" stroke-linecap="round"/>
+  <circle cx="91" cy="94" r="21" fill="#BD731E"/>
+  <circle cx="91" cy="90" r="21" fill="url(#gold)"/>
+  <path d="M78 86a14 14 0 0 1 13-9" fill="none" stroke="#FFF5BD" stroke-width="3.4" stroke-linecap="round"/>
+</svg>
