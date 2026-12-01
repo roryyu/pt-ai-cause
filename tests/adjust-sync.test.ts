@@ -1,13 +1,15 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // 隔离 DB 与环境变量依赖（与 operators.test.ts 同模式）
 const envMock = vi.hoisted(() => ({
   DATABASE_URL: "postgresql://localhost:5432/test?schema=cause",
   ADJUST_RS_API_BASE_URL: "https://automate.adjust.com/reports-service",
   ADJUST_QUERY_CACHE_ENABLED: false,
+  ADJUST_API_TOKEN: undefined as string | undefined,
 }));
+const prismaMock = vi.hoisted(() => ({ $queryRawUnsafe: vi.fn(), $executeRawUnsafe: vi.fn() }));
 vi.mock("@/lib/env", () => ({ env: envMock }));
-vi.mock("@/lib/db", () => ({ prisma: {} }));
+vi.mock("@/lib/db", () => ({ prisma: prismaMock }));
 
 import {
   ADJUST_METRIC_COLUMNS,
@@ -17,24 +19,50 @@ import {
   buildDayChunks,
   buildDateRangeChunks,
   parseEventIds,
+  loadDecisionCampaignNames,
   runAdjustSync,
   AdjustSyncConfigError,
 } from "@/lib/server/integrations/adjust-sync";
 
-// ─── 数据落地开关（ADJUST_QUERY_CACHE_ENABLED，与查询缓存/分解落库共用，默认关闭） ───
+beforeEach(() => {
+  prismaMock.$queryRawUnsafe.mockReset();
+  prismaMock.$executeRawUnsafe.mockReset();
+});
 
-describe("runAdjustSync 数据落地开关", () => {
-  it("关闭（默认）：直接返回 skipped，不请求上游、不写库（无 token 也不报配置错误）", async () => {
+// ─── 同步门控：与 google-ads-sync 同口径，不受 ADJUST_QUERY_CACHE_ENABLED 限制 ───
+
+describe("runAdjustSync 同步门控（落地开关仅管查询链路）", () => {
+  it("开关关闭（默认）不再跳过同步：缺 token 直接报 AdjustSyncConfigError", async () => {
     envMock.ADJUST_QUERY_CACHE_ENABLED = false;
-    const result = await runAdjustSync({ days: 3 });
-    expect(result).toMatchObject({ ok: true, upserted: 0, chunks: 0, failedDays: [] });
-    expect(result.skipped).toContain("ADJUST_QUERY_CACHE_ENABLED=false");
+    await expect(runAdjustSync({ days: 3 })).rejects.toThrow(AdjustSyncConfigError);
   });
 
-  it("开启后恢复原行为：缺 token 仍报 AdjustSyncConfigError", async () => {
-    envMock.ADJUST_QUERY_CACHE_ENABLED = true;
-    await expect(runAdjustSync({})).rejects.toThrow(AdjustSyncConfigError);
-    envMock.ADJUST_QUERY_CACHE_ENABLED = false;
+  it("decision.campaigns 无可用 name（表不存在/为空）：合法跳过，不请求上游", async () => {
+    envMock.ADJUST_API_TOKEN = "test-token";
+    prismaMock.$queryRawUnsafe.mockResolvedValue([]);
+    const result = await runAdjustSync({ days: 1 });
+    expect(result).toMatchObject({ ok: true, upserted: 0, chunks: 0, failedDays: [] });
+    expect(result.skipped).toContain("decision.campaigns");
+    delete envMock.ADJUST_API_TOKEN;
+  });
+});
+
+// ─── 同步白名单：decision.campaigns.name ↔ campaign_network ─────────────────
+
+describe("loadDecisionCampaignNames / campaign_network__in 过滤", () => {
+  it("白名单取 decision.campaigns 去空去重 name；表不存在时降级空数组", async () => {
+    prismaMock.$queryRawUnsafe.mockResolvedValue([{ name: "A" }, { name: "B" }]);
+    expect(await loadDecisionCampaignNames()).toEqual(["A", "B"]);
+    expect(prismaMock.$queryRawUnsafe.mock.calls[0]![0]).toContain("decision.campaigns");
+    prismaMock.$queryRawUnsafe.mockRejectedValue(new Error("schema decision does not exist"));
+    expect(await loadDecisionCampaignNames()).toEqual([]);
+  });
+
+  it("buildSyncReportParams：传入白名单附 campaign_network__in，缺省不附（兼容旧调用）", () => {
+    const params = buildSyncReportParams("-1d:-1d", DEFAULT_UTC_OFFSET, ["XC_iOS", "GP APP"]);
+    expect(params["campaign_network__in"]).toBe("XC_iOS,GP APP");
+    expect(buildSyncReportParams("-1d:-1d", DEFAULT_UTC_OFFSET)["campaign_network__in"]).toBeUndefined();
+    expect(buildSyncReportParams("-1d:-1d", DEFAULT_UTC_OFFSET, [])["campaign_network__in"]).toBeUndefined();
   });
 });
 
@@ -59,26 +87,30 @@ describe("parseEventIds（事件 slug 动态校验）", () => {
 // ─── buildSyncReportParams：同步拉数参数组装（含时区口径） ─────────────────────
 
 describe("buildSyncReportParams（同步请求参数）", () => {
-  it("5 维粒度 + 16 指标 + 区间/时区/排序齐备，指标与落库列对齐", () => {
+  it("5 维粒度 + 17 指标 + 区间/时区/排序齐备，指标与落库列对齐", () => {
     const params = buildSyncReportParams("-3d:-3d", DEFAULT_UTC_OFFSET);
     expect(params["dimensions"]).toBe("day,network,country_code,os_name,campaign_network");
     expect(params["dimensions"]).toBe(ADJUST_DIMENSION_COLUMNS.join(","));
-    expect(params["metrics"]).toBe(ADJUST_METRIC_COLUMNS.join(","));
+    // metrics 用上游 slug，当前本地列名与上游一致（含 reinstalls）
+    const upstreamMetrics = params["metrics"]!.split(",");
+    expect(upstreamMetrics).toHaveLength(ADJUST_METRIC_COLUMNS.length);
+    expect(upstreamMetrics).toContain("reinstalls");
+    expect(upstreamMetrics).toContain("installs");
     expect(params["date_period"]).toBe("-3d:-3d");
     expect(params["utc_offset"]).toBe("+08:00");
     expect(params["sort"]).toBe("-installs");
   });
 
-  it("指标集含真实花费口径 cost/adjust_cost（修成本盲区）与新增漏斗/DAU/反欺诈指标", () => {
+  it("指标集含真实花费口径 cost/adjust_cost（修成本盲区）与新增漏斗/下载/DAU/反欺诈指标", () => {
     const metrics = ADJUST_METRIC_COLUMNS as readonly string[];
     for (const m of [
       "cost", "adjust_cost", "network_cost", "base_sessions",
       "organic_installs", "non_organic_installs", "reattributions",
-      "daus", "rejected_installs",
+      "daus", "rejected_installs", "reinstalls",
     ]) {
       expect(metrics).toContain(m);
     }
-    expect(metrics).toHaveLength(16);
+    expect(metrics).toHaveLength(17);
   });
 
   it("自定义时区原样透传", () => {

@@ -13,15 +13,17 @@
  * 1. 事件 slug 动态校验：拉 `/events` 终端比对自定义事件 slug（上游改名预警，不阻断）
  * 2. 建表（幂等；reset 时先 DROP 再按最新 5 维 DDL 重建 —— PK 变更/全量回补用）
  * 3. **按天分块**拉取 `/csv_report`（day×network×country_code×os_name×campaign_network 5 维粒度，
- *    16 个可加指标；单日 5 维实测 ~24s，故 1 天/请求，超时 90s；429/5xx 指数退避重试）
+ *    17 个可加指标；单日 5 维实测 ~24s，故 1 天/请求，超时 90s；429/5xx 指数退避重试）
  * 4. CSV 解析（connectors/csv.ts，去 BOM + 数值推断）→ 幂等 upsert 至 data.adjust_daily_metrics
- * 5. 挂载自定义语义模型「Adjust 投放日指标」（cause.semantic_models，16 指标/5 维）
+ * 5. 挂载自定义语义模型「Adjust 投放日指标」（cause.semantic_models，17 指标/5 维）
  * 6. 补录 Adjust 口径指标定义（cause.metrics，含派生率 formula 目录，ON CONFLICT 幂等）
  *
  * 依赖 .env：ADJUST_API_TOKEN（必填）、DATABASE_URL、
  *           ADJUST_RS_API_BASE_URL（可选）、ADJUST_RS_UTC_OFFSET（可选，缺省 +08:00）
- * 开关：ADJUST_QUERY_CACHE_ENABLED（与查询缓存/分解落库共用，默认关闭）——
- *       关闭时 runAdjustSync 直接返回 skipped，不请求上游、不写库（CLI/API/初始化脚本同口径）
+ * 同步范围：只同步 decision.campaigns 的 name 命中 campaign_network 的行
+ *          （上游 campaign_network__in 精准过滤 + 落库前本地二次校验）；
+ *          与 google-ads-sync 同口径：同步本身不受 ADJUST_QUERY_CACHE_ENABLED 门控
+ *          （该开关仍管查询缓存/分解落库/本地 SQL 守卫，行为不变）。
  * 幂等：重复执行为 upsert / 先删后插，可安全重跑；单日失败不阻断整批回补（记 warning 续跑）。
  */
 import { prisma } from "@/lib/db";
@@ -31,13 +33,15 @@ import { computeBackoffMs } from "@/lib/server/connectors/api-cache";
 import { parseRetryAfterMs } from "@/lib/server/connectors/api";
 
 /**
- * Adjust 上游指标 slug（16 个可加指标）——经活体 API 探活确认本账号有数：
+ * Adjust 上游指标 slug（17 个可加指标）——经活体 API 探活确认本账号有数：
  * 漏斗/拆分/事件/DAU/反欺诈为 BIGINT 计数，cost/adjust_cost/network_cost 为 NUMERIC 花费。
+ * reinstalls（重新下载安装，官网「重新下载安装」口径）；上游无 downloads slug（活体探活 400 Unsupported metric），
+ * 故本地列名直接用 reinstalls 与上游对齐，避免与 installs（首次归因安装）口径混淆。
  * 说明：network_cost 该账号未对接渠道成本 API，恒为 0，保留以对齐官方三口径（接入后自动有数）；
  * 收入/ROAS/eCPI 类为权限门控（loc=revenue/ecpm），无法接入，故不在此列。
  */
 export const ADJUST_METRIC_COLUMNS = [
-  "impressions", "clicks", "installs", "sessions", "base_sessions",
+  "impressions", "clicks", "installs", "reinstalls", "sessions", "base_sessions",
   "organic_installs", "non_organic_installs", "reattributions",
   "register_events", "firstdeposit_events", "recalldeposit_events",
   "daus", "rejected_installs",
@@ -58,7 +62,7 @@ const REQUEST_TIMEOUT_MS = 90_000;
 const MAX_RETRIES = 3;
 
 /**
- * 本地列 ← 上游 slug + 落库转换（顺序 = INSERT 列顺序：5 维在前、16 指标在后）。
+ * 本地列 ← 上游 slug + 落库转换（顺序 = INSERT 列顺序：5 维在前、17 指标在后）。
  * dim=文本主键，int=BIGINT 计数（Math.round），num=NUMERIC 花费（原样）。
  */
 const COLUMN_SOURCES: ReadonlyArray<{ col: string; slug: string; kind: "dim" | "int" | "num" }> = [
@@ -70,6 +74,7 @@ const COLUMN_SOURCES: ReadonlyArray<{ col: string; slug: string; kind: "dim" | "
   { col: "impressions", slug: "impressions", kind: "int" },
   { col: "clicks", slug: "clicks", kind: "int" },
   { col: "installs", slug: "installs", kind: "int" },
+  { col: "reinstalls", slug: "reinstalls", kind: "int" },
   { col: "sessions", slug: "sessions", kind: "int" },
   { col: "base_sessions", slug: "base_sessions", kind: "int" },
   { col: "organic_installs", slug: "organic_installs", kind: "int" },
@@ -158,15 +163,34 @@ export function parseEventIds(body: string): string[] {
   return [...new Set(body.match(/\b[a-z][a-z0-9]+\b/g) ?? [])];
 }
 
-/** 组装单个分块的 /csv_report 请求参数（维度/指标/区间/时区/排序） */
-export function buildSyncReportParams(datePeriod: string, utcOffset: string): Record<string, string> {
-  return {
+/** 组装单个分块的 /csv_report 请求参数（维度/指标/区间/时区/排序；campaignNames 非空时附 campaign_network__in 精准过滤）。
+ * metrics 用上游 slug（经 COLUMN_SOURCES 映射，当前本地列名与上游 slug 一致）。 */
+export function buildSyncReportParams(datePeriod: string, utcOffset: string, campaignNames?: string[]): Record<string, string> {
+  const upstreamMetrics = COLUMN_SOURCES.filter((c) => c.kind !== "dim").map((c) => c.slug);
+  const params: Record<string, string> = {
     dimensions: ADJUST_DIMENSION_COLUMNS.join(","),
-    metrics: ADJUST_METRIC_COLUMNS.join(","),
+    metrics: upstreamMetrics.join(","),
     date_period: datePeriod,
     utc_offset: utcOffset,
     sort: "-installs",
   };
+  if (campaignNames && campaignNames.length > 0) params["campaign_network__in"] = campaignNames.join(",");
+  return params;
+}
+
+/**
+ * 同步白名单：decision.campaigns 的 name（去空去重，排序稳定）。
+ * decision schema/表不存在（如未部署 decision 的库）时返回空数组，由主流程记 warning 跳过。
+ */
+export async function loadDecisionCampaignNames(): Promise<string[]> {
+  try {
+    const rows = await prisma.$queryRawUnsafe<Array<{ name: string }>>(
+      "SELECT DISTINCT name FROM decision.campaigns WHERE name IS NOT NULL AND name <> '' ORDER BY name",
+    );
+    return rows.map((r) => r.name);
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -273,7 +297,7 @@ async function rsFetch(base: string, path: string, params: Record<string, string
 
 // ─── 落库（建表 + 批量 upsert） ────────────────────────────────────────────────
 
-/** 幂等建表：5 维主键 + 16 指标列（计数 BIGINT、花费 NUMERIC）；已存在则跳过 */
+/** 幂等建表：5 维主键 + 17 指标列（计数 BIGINT、花费 NUMERIC）；已存在则跳过，存量表补 reinstalls 列 */
 async function ensureTable(): Promise<void> {
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS data.adjust_daily_metrics (
@@ -285,6 +309,7 @@ async function ensureTable(): Promise<void> {
       impressions          BIGINT NOT NULL DEFAULT 0,
       clicks               BIGINT NOT NULL DEFAULT 0,
       installs             BIGINT NOT NULL DEFAULT 0,
+      reinstalls           BIGINT NOT NULL DEFAULT 0,
       sessions             BIGINT NOT NULL DEFAULT 0,
       base_sessions        BIGINT NOT NULL DEFAULT 0,
       organic_installs     BIGINT NOT NULL DEFAULT 0,
@@ -304,9 +329,19 @@ async function ensureTable(): Promise<void> {
   `);
   await prisma.$executeRawUnsafe("CREATE INDEX IF NOT EXISTS idx_adm_date ON data.adjust_daily_metrics(stat_date)");
   await prisma.$executeRawUnsafe("CREATE INDEX IF NOT EXISTS idx_adm_network ON data.adjust_daily_metrics(network)");
+  // 存量兼容：早期版本曾用 downloads 列名（实为 reinstalls 口径），统一改名消除歧义
+  await prisma.$executeRawUnsafe(`
+    DO $$ BEGIN
+      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='data' AND table_name='adjust_daily_metrics' AND column_name='downloads') THEN
+        ALTER TABLE data.adjust_daily_metrics RENAME COLUMN downloads TO reinstalls;
+      END IF;
+    END $$;
+  `);
+  // 幂等补列（新装走上方 CREATE 已含；更旧的表无此列）
+  await prisma.$executeRawUnsafe("ALTER TABLE data.adjust_daily_metrics ADD COLUMN IF NOT EXISTS reinstalls BIGINT NOT NULL DEFAULT 0");
 }
 
-/** 批量幂等 upsert（ON CONFLICT 5 维 DO UPDATE 全 16 指标）；返回受影响行数 */
+/** 批量幂等 upsert（ON CONFLICT 5 维 DO UPDATE 全 17 指标）；返回受影响行数 */
 async function upsertRecords(records: Record<string, unknown>[]): Promise<number> {
   const colCount = COLUMN_SOURCES.length;
   const insertCols = [...INSERT_COLS, "synced_at"].join(", ");
@@ -337,15 +372,6 @@ async function upsertRecords(records: Record<string, unknown>[]): Promise<number
 
 export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<AdjustSyncResult> {
   const log = options.onLog ?? (() => undefined);
-  // Adjust 数据落地开关（与查询缓存/分解落库共用，默认关闭）：关闭时跳过同步，不请求上游、不写库
-  if (!env.ADJUST_QUERY_CACHE_ENABLED) {
-    const skipped = "Adjust 数据落地开关已关闭（ADJUST_QUERY_CACHE_ENABLED=false），本次跳过同步";
-    log(`⏭️ ${skipped}`);
-    return {
-      ok: true, datePeriod: "", utcOffset: options.utcOffset ?? env.ADJUST_RS_UTC_OFFSET ?? DEFAULT_UTC_OFFSET,
-      upserted: 0, chunks: 0, failedDays: [], skipped, warnings: [],
-    };
-  }
   const token = env.ADJUST_API_TOKEN;
   if (!token) {
     throw new AdjustSyncConfigError("缺少 ADJUST_API_TOKEN，请在 .env 中配置（Adjust 控制面板 → 账户设置 → 个人档案）");
@@ -361,6 +387,15 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
   const chunks = useRange ? buildDateRangeChunks(options.from!, options.to!) : buildDayChunks(days);
   const datePeriod = useRange ? `${options.from}:${options.to}` : `-${days}d:-1d`;
   const warnings: string[] = [];
+
+  // ─── 0. 同步白名单：decision.campaigns.name ↔ campaign_network（与 google-ads 同步同口径，不受落地开关门控） ───
+  const campaignNames = await loadDecisionCampaignNames();
+  if (campaignNames.length === 0) {
+    const skipped = "decision.campaigns 无可用 name（表不存在或为空），本次跳过同步";
+    log(`⏭️ ${skipped}`);
+    return { ok: true, datePeriod, utcOffset, upserted: 0, chunks: 0, failedDays: [], skipped, warnings };
+  }
+  log(`→ 同步白名单：decision.campaigns 共 ${campaignNames.length} 个 name（campaign_network__in 精准过滤）`);
 
   // ─── 1. 事件 slug 动态校验（上游改名预警，不阻断同步） ──────────────────
   // 报表指标 slug 约定：{事件id}_events；/events 终端返回事件 id（无 _events 后缀）
@@ -392,7 +427,7 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
     log("→ reset：DROP TABLE data.adjust_daily_metrics（清空重同步，按 5 维 DDL 重建）...");
     await prisma.$executeRawUnsafe("DROP TABLE IF EXISTS data.adjust_daily_metrics");
   }
-  log("→ 确保 data.adjust_daily_metrics 表存在（5 维主键 + 16 指标）...");
+  log("→ 确保 data.adjust_daily_metrics 表存在（5 维主键 + 17 指标）...");
   await ensureTable();
 
   // ─── 3. 按天分块拉取 CSV 报告 + upsert（单日失败不阻断整批） ──────────────
@@ -401,7 +436,7 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
   const failedDays: string[] = [];
   for (const chunk of chunks) {
     try {
-      const reportRes = await rsFetch(base, "csv_report", buildSyncReportParams(chunk, utcOffset), token);
+      const reportRes = await rsFetch(base, "csv_report", buildSyncReportParams(chunk, utcOffset, campaignNames), token);
       if (reportRes.status === 204) {
         log(`   ${chunk}：204 区间无数据，跳过`);
         continue;
@@ -411,7 +446,9 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
       }
       const table = parseCsvTable(await reportRes.text());
       // 主键关键列（day/network/country_code）缺失的行剔除；os_name/campaign_network 允许空串
-      const records = csvTableToObjects(table).filter((r) => r["day"] && r["network"] && r["country_code"]);
+      // 白名单二次校验：只落 campaign_network 命中 decision.campaigns.name 的行（防上游过滤口径偏差）
+      const whitelist = new Set(campaignNames);
+      const records = csvTableToObjects(table).filter((r) => r["day"] && r["network"] && r["country_code"] && whitelist.has(String(r["campaign_network"] ?? "")));
       if (records.length === 0) {
         log(`   ${chunk}：无有效数据行，跳过`);
         continue;
@@ -427,17 +464,18 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
     }
   }
 
-  // ─── 4. 语义模型挂载（先删后插，幂等；16 指标 / 5 维） ────────────────────
+  // ─── 4. 语义模型挂载（先删后插，幂等；17 指标 / 5 维） ────────────────────
   log("→ 挂载语义模型「Adjust 投放日指标」（cause.semantic_models）...");
   const fields = {
     description:
       "Adjust 归因平台真实投放数据：日×渠道(network)×国家(country_code)×系统(os_name)×计划(campaign_network) 5 维粒度的" +
-      "安装/会话/自然量拆分/自定义事件/DAU/反欺诈/花费指标，由 Adjust 同步（scripts/sync-adjust-data.ts 或 " +
+      "安装/下载/会话/自然量拆分/自定义事件/DAU/反欺诈/花费指标，由 Adjust 同步（scripts/sync-adjust-data.ts 或 " +
       "POST /api/v1/syncs/adjust）按天分块从报告服务 API 同步（T+1）",
     timeColumn: "stat_date",
     metrics: [
       // apiSlug：上游 Adjust API 的指标 slug（API 源直查时算子自动映射，与本地字段名不同时用）；同名指标缺省
       { id: "installs", name: "安装量", column: "installs", agg: "sum", unit: "次", description: "Adjust 归因安装数（install 事件）" },
+      { id: "reinstalls", name: "重新下载安装量", column: "reinstalls", agg: "sum", unit: "次", description: "重新下载安装数（上游 reinstalls，官网「重新下载安装」口径；与 installs 首次归因安装口径不同）" },
       { id: "clicks", name: "点击量", column: "clicks", agg: "sum", unit: "次", description: "广告点击数" },
       { id: "impressions", name: "展示量", column: "impressions", agg: "sum", unit: "次", description: "广告展示数（部分渠道不回传，可能为 0）" },
       { id: "sessions", name: "会话数", column: "sessions", agg: "sum", unit: "次", description: "应用会话总数（含安装/再归因会话）" },
@@ -482,6 +520,7 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
   const metrics: Array<[string, string, string, string, string]> = [
     // 基指标（可加，直接对应落库列）
     ["metric_adjust_installs", "Adjust 安装量", "Adjust 归因口径的应用安装数", "SUM(installs)", "次"],
+    ["metric_adjust_reinstalls", "Adjust 重新下载安装量", "重新下载安装数（上游 reinstalls，与首次归因安装口径不同）", "SUM(reinstalls)", "次"],
     ["metric_adjust_register", "Adjust 注册数", "Register 自定义事件数", "SUM(register_cnt)", "人"],
     ["metric_adjust_fd", "Adjust 首存数（FD）", "FirstDeposit 自定义事件数", "SUM(first_deposit_cnt)", "人"],
     ["metric_adjust_rd", "Adjust 复存数（RD）", "RecallDeposit 自定义事件数", "SUM(recall_deposit_cnt)", "人"],
@@ -496,6 +535,8 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
     ["metric_adjust_ecpi", "Adjust eCPI", "有效安装成本 = 花费 / 安装", "cost / installs", "美元"],
     ["metric_adjust_rejected_rate", "Adjust 拒绝安装率", "拒绝安装 / 安装", "rejected_installs / installs", "%"],
   ];
+  // 清理早期版本遗留的 downloads 口径指标（已改名 reinstalls，幂等）
+  await prisma.$executeRawUnsafe("DELETE FROM cause.metrics WHERE id = 'metric_adjust_downloads'");
   for (const [id, name, desc, formula, unit] of metrics) {
     await prisma.$executeRawUnsafe(
       `INSERT INTO cause.metrics(id, name, description, formula, unit, owner_id, status, version, updated_at)

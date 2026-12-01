@@ -5,7 +5,7 @@
  * 1. 确保 data schema 存在（adjust-sync 的 ensureTable 只建表，schema 缺失会在建表时失败）
  * 2. 注册/刷新 API 数据源「Adjust 报告服务」（cause.data_sources；bearer 凭证取 ADJUST_API_TOKEN；
  *    名字是 adjust-sync.ts 挂载语义模型时血缘关联的锚点，勿改名）
- * 3. 经 runAdjustSync 完成语义初始化——挂载语义模型「Adjust 投放日指标」（5 维 / 16 指标，
+ * 3. 经 runAdjustSync 完成语义初始化——挂载语义模型「Adjust 投放日指标」（5 维 / 17 指标，
  *    自动关联第 2 步的数据源）并补录 Adjust 口径指标定义（cause.metrics），随后按参数回补数据
  *
  * 运行：npx tsx scripts/init-adjust-source.ts [--days N | --from YYYY-MM-DD --to YYYY-MM-DD] [--reset]
