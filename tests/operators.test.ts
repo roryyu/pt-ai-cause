@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // 算子测试：隔离 DB 与环境变量依赖（与 semantic-models.test.ts 同模式）
 const envMock = vi.hoisted(() => ({
@@ -743,5 +743,90 @@ describe("本地 SQL 通路开关（ASK_LOCAL_SQL_ENABLED）", () => {
     const result = await runOperator("aggregate", { metric: "spend", groupBy: "ad_channel" });
     expect(result.ok).toBe(true);
     expect(queryMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ─── Google Ads 本地落地表：分流层不再解析为 API 直查 + 白名单豁免总开关 ───────────
+
+const GADS_MODEL: SemanticModelDef = {
+  id: "semantic_model_google_ads_daily",
+  name: "Google Ads 投放日指标",
+  schema: "data",
+  table: "google_ads_daily_metrics",
+  timeColumn: "stat_date",
+  description: "",
+  dataSourceId: "data_source_gads",
+  metrics: [{ id: "clicks", name: "点击量", column: "clicks", agg: "sum", description: "" }],
+  dimensions: [
+    { id: "campaign_name", name: "Campaign 名称", column: "campaign_name", description: "" },
+    { id: "stat_date", name: "日期", column: "stat_date", description: "" },
+  ],
+};
+
+const GADS_SOURCE = {
+  id: "data_source_gads",
+  name: "Google Ads",
+  type: "api",
+  apiConfig: { endpoint: "https://googleads.googleapis.com", protocol: "google_ads", authType: "adc" },
+  builtin: false,
+  status: "active",
+} as never;
+
+describe("Google Ads 本地落地表分流（白名单豁免 ASK_LOCAL_SQL_ENABLED）", () => {
+  beforeEach(() => {
+    envMock.ASK_LOCAL_SQL_ENABLED = false;
+    // 贴近生产：与内置模型共存（clicks 与 Adjust 同名 → 目录生成表名限定 key）
+    listAllModelsMock.mockResolvedValue([...DEMO_SEMANTIC_MODELS, GADS_MODEL] as never);
+    listDataSourcesMock.mockResolvedValue([GADS_SOURCE]);
+    cachedRestRequestMock.mockReset();
+    queryMock.mockReset();
+  });
+  afterEach(() => {
+    envMock.ASK_LOCAL_SQL_ENABLED = true;
+    listAllModelsMock.mockResolvedValue(DEMO_SEMANTIC_MODELS as never);
+    listDataSourcesMock.mockResolvedValue([]);
+  });
+
+  it("aggregate：google_ads 源不再解析为 API 直查，总开关关闭仍走本地 SQL", async () => {
+    // 同名共存时目录 key 为表名限定 id，且可被精确寻址
+    expect(operatorMetricCatalog([...DEMO_SEMANTIC_MODELS, GADS_MODEL]).find((m) => m.modelId === GADS_MODEL.id)?.key)
+      .toBe("google_ads_daily_metrics.clicks");
+    queryMock.mockResolvedValue({
+      columns: ["campaign_name", "clicks"], rows: [{ campaign_name: "A", clicks: 3 }],
+      rowCount: 1, elapsedMs: 5, truncated: false,
+    } as never);
+    const result = await runOperator("aggregate", { metric: "google_ads_daily_metrics.clicks", groupBy: "campaign_name" });
+    expect(result.ok).toBe(true);
+    expect(result.sql).toContain("FROM data.google_ads_daily_metrics");
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    expect(cachedRestRequestMock).not.toHaveBeenCalled();
+  });
+
+  it("timeseries / filter 同样豁免，不触达 API", async () => {
+    queryMock.mockResolvedValue({ columns: [], rows: [], rowCount: 0, elapsedMs: 5, truncated: false } as never);
+    const ts = await runOperator("timeseries", { metric: "google_ads_daily_metrics.clicks" });
+    expect(ts.ok).toBe(true);
+    const fl = await runOperator("filter", { model: "semantic_model_google_ads_daily", from: "2026-11-20", to: "2026-11-26" });
+    expect(fl.ok).toBe(true);
+    expect(fl.sql).toContain("FROM data.google_ads_daily_metrics");
+    expect(queryMock).toHaveBeenCalledTimes(2);
+    expect(cachedRestRequestMock).not.toHaveBeenCalled();
+  });
+
+  it("非白名单本地模型在总开关关闭时仍被拦截（其他链路不受影响）", async () => {
+    listAllModelsMock.mockResolvedValue(DEMO_SEMANTIC_MODELS as never);
+    listDataSourcesMock.mockResolvedValue([]);
+    const result = await runOperator("aggregate", { metric: "spend", groupBy: "ad_channel" });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("本地 SQL 查询已停用");
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("transform 不传目标表名，总开关关闭时仍被拦截（白名单豁免仅限四个取数算子）", async () => {
+    listAllModelsMock.mockResolvedValue([...DEMO_SEMANTIC_MODELS, GADS_MODEL] as never);
+    const result = await runOperator("transform", {});
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("本地 SQL 查询已停用");
+    expect(queryMock).not.toHaveBeenCalled();
   });
 });

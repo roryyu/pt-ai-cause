@@ -295,19 +295,33 @@ const DATE_INPUT = z.string().regex(DATE_REGEX);
 // LLM 只用语义 key 指定指标/维度，算子据 entry.dataSourceId 自动选择物理执行路径，
 // 永不暴露 sourceId / 上游 slug / 物理字段名——从源头消除指标维度混乱。
 
-/** 解析指标所属数据源：API 源返回其配置（走 cachedRestRequest 本地缓存+直查），PG/内置源返回 null（走本地 SQL） */
+/**
+ * 已同步落地的本地表白名单（data schema，小写裸表名）：
+ * 这些表由定时同步任务持续入库，取数一律本地 SQL，即使本地 SQL 总开关
+ * （ASK_LOCAL_SQL_ENABLED）关闭也豁免放行；不走 API 直查分流。
+ */
+export const LOCAL_SYNCED_TABLES = new Set(["google_ads_daily_metrics"]);
+
+/** 解析指标所属数据源：API 源返回其配置（走 cachedRestRequest 本地缓存+直查），PG/内置源返回 null（走本地 SQL）。
+ * Google Ads 源例外：数据已同步落地 data.google_ads_daily_metrics，一律本地 SQL，不再 API 直查。 */
 async function resolveApiSource(dataSourceId?: string | null): Promise<ResolvedDataSource | null> {
   if (!dataSourceId) return null;
   const source = (await listDataSources()).find((s) => s.id === dataSourceId);
-  return source && source.type === "api" && source.apiConfig?.endpoint ? source : null;
+  if (!source || source.type !== "api" || !source.apiConfig?.endpoint) return null;
+  if (source.apiConfig.protocol === "google_ads") return null;
+  return source;
 }
 
 /**
  * 算子本地 SQL 执行入口（统一护栏）：ASK_LOCAL_SQL_ENABLED=false 时拒绝执行，
- * /ask 仅经 API 数据源取数；开关开启时走只读查询。本地同步数据恢复后如需本地分析再置 true。
+ * /ask 仅经 API 数据源取数；开关开启时走只读查询。
+ * 例外：已同步落地白名单表（LOCAL_SYNCED_TABLES，如 Google Ads 每日指标）不受总开关限制，
+ * 传入目标表名（schema.table）即可豁免放行。
  */
-function executeLocalOperatorSql(sql: string, options: { maxRows: number }) {
-  if (!env.ASK_LOCAL_SQL_ENABLED) {
+function executeLocalOperatorSql(sql: string, options: { maxRows: number }, table?: string) {
+  const bareTable = table?.slice(table.indexOf(".") + 1).toLowerCase();
+  const whitelisted = !!bareTable && LOCAL_SYNCED_TABLES.has(bareTable);
+  if (!env.ASK_LOCAL_SQL_ENABLED && !whitelisted) {
     throw new Error("本地 SQL 查询已停用（ASK_LOCAL_SQL_ENABLED=false）：/ask 仅经 API 数据源取数，请改用 API 源指标的算子（aggregate/filter/timeseries/anomaly）或 query_api_source");
   }
   return executeReadOnlyQuery(env.DATABASE_URL, sql, options);
@@ -621,7 +635,7 @@ export async function runAggregateOp(input: z.infer<typeof AggregateInput>): Pro
   }
   const sql = buildAggregateSql(entry, dim, input);
   try {
-    const result = await executeLocalOperatorSql(sql, { maxRows: 200 });
+    const result = await executeLocalOperatorSql(sql, { maxRows: 200 }, entry.table);
     return {
       ok: true, operatorId: "aggregate", columns: result.columns, rows: result.rows,
       rowCount: result.rowCount, sql, elapsedMs: Date.now() - start,
@@ -707,7 +721,7 @@ export async function runTimeSeriesOp(input: z.infer<typeof TimeSeriesInput>): P
   }
   const sql = buildTimeSeriesSql(entry, input);
   try {
-    const result = await executeLocalOperatorSql(sql, { maxRows: 800 });
+    const result = await executeLocalOperatorSql(sql, { maxRows: 800 }, entry.table);
     return {
       ok: true, operatorId: "timeseries", columns: result.columns, rows: result.rows,
       rowCount: result.rowCount, sql, elapsedMs: Date.now() - start,
@@ -797,7 +811,7 @@ export async function runAnomalyOp(input: z.infer<typeof AnomalyInput>): Promise
   }
   const sql = buildAnomalySql(entry, input);
   try {
-    const result = await executeLocalOperatorSql(sql, { maxRows: 50 });
+    const result = await executeLocalOperatorSql(sql, { maxRows: 50 }, entry.table);
     const anomalyCount = result.rows.filter((r) => r.flag === "异常").length;
     return {
       ok: true, operatorId: "anomaly", columns: result.columns, rows: result.rows,
@@ -914,7 +928,7 @@ export async function runFilterOp(input: z.infer<typeof FilterInput>): Promise<O
   }
   const sql = buildFilterSql(model, dims, metricExprs, filters, input);
   try {
-    const result = await executeLocalOperatorSql(sql, { maxRows: 200 });
+    const result = await executeLocalOperatorSql(sql, { maxRows: 200 }, `${model.schema}.${model.table}`);
     return {
       ok: true, operatorId: "filter", columns: result.columns, rows: result.rows,
       rowCount: result.rowCount, sql, elapsedMs: Date.now() - start,

@@ -17,7 +17,7 @@ const mocks = vi.hoisted(() => ({
   runAgentWorkflow: vi.fn(),
   runDeepResearch: vi.fn(),
   chatCompletion: vi.fn(),
-  readGoogleAdsReport: vi.fn(),
+  readGoogleAdsLocalReport: vi.fn(),
   resolveDataSource: vi.fn(),
   loadGraph: vi.fn(),
   queryGraph: vi.fn(),
@@ -30,10 +30,7 @@ vi.mock("@/lib/server/agents/supervisor", () => ({ runAgentWorkflow: mocks.runAg
 vi.mock("@/lib/server/agents/deep-research", () => ({ runDeepResearch: mocks.runDeepResearch }));
 vi.mock("@/lib/server/model-gateway", () => ({ chatCompletion: mocks.chatCompletion }));
 vi.mock("@/lib/server/connectors/datasources", () => ({ resolveDataSource: mocks.resolveDataSource }));
-vi.mock("@/lib/server/connectors/google-ads", async (importOriginal) => ({
-  ...await importOriginal<typeof import("@/lib/server/connectors/google-ads")>(),
-  readGoogleAdsReport: mocks.readGoogleAdsReport,
-}));
+vi.mock("@/lib/server/integrations/google-ads-report", () => ({ readGoogleAdsLocalReport: mocks.readGoogleAdsLocalReport }));
 vi.mock("@/lib/server/research-graph/store", () => ({ loadGraph: mocks.loadGraph }));
 vi.mock("@/lib/server/research-graph/query", () => ({ queryGraph: mocks.queryGraph }));
 
@@ -329,11 +326,11 @@ describe("MCP 已核对的日趋势", () => {
     const totals = { spendMicros: "1182376000", impressions: "25764", clicks: "120" };
     const report = { scope, timeZone: "Asia/Shanghai", currency: "USD", status: "complete", totals };
     const days = [{ date: scope.startDate, ...totals }];
-    mocks.resolveDataSource.mockResolvedValue({ type: "api", builtin: false, apiConfig: {} });
-    mocks.readGoogleAdsReport.mockResolvedValue({ report, days });
+    mocks.resolveDataSource.mockResolvedValue({ type: "api", builtin: false, apiConfig: { protocol: "google_ads" } });
+    mocks.readGoogleAdsLocalReport.mockResolvedValue({ report, days });
     const result = await runAskTask({ question: "单日实际投放数据", googleAdsReport: scope, includeDailyChart: true }, ACTOR, undefined, "sample-source");
-    expect(mocks.readGoogleAdsReport).toHaveBeenCalledTimes(1);
-    expect(mocks.readGoogleAdsReport).toHaveBeenCalledWith({}, scope);
+    expect(mocks.readGoogleAdsLocalReport).toHaveBeenCalledTimes(1);
+    expect(mocks.readGoogleAdsLocalReport).toHaveBeenCalledWith(scope);
     expect(mocks.runAgentWorkflow).not.toHaveBeenCalled();
     expect(result.googleAdsReport).toEqual(report);
     expect(result.googleAdsDaily).toEqual(days);

@@ -148,9 +148,13 @@ for (const protocol of ["google_ads", "ga4"] as const) {
       expect(result.status).toBe("completed");
       expect(mocks.toolResults).toHaveLength(2);
       expect(mocks.toolResults.find((row) => row.sourceName === "Adjust")).toMatchObject({ outcome: "success", rows: [{ installs: 3 }] });
-      expect(mocks.toolResults.find((row) => row.sourceName === "Google")).toMatchObject({ outcome: mode === "empty" ? "empty" : "unavailable" });
+      // Google Ads 已切本地落地表：query_api_source 不再装配该源，一律非致命 unavailable（不直连 API）
+      expect(mocks.toolResults.find((row) => row.sourceId === sources[1]!.id)).toMatchObject({
+        outcome: protocol === "google_ads" || mode !== "empty" ? "unavailable" : "empty",
+      });
       expect(result.answer).toContain('"installs":3');
-      expect(result.answer).toContain('"sourceName":"Google"');
+      if (protocol === "ga4") expect(result.answer).toContain('"sourceName":"Google"');
+      else expect(result.answer).toContain(`"sourceId":"${sources[1]!.id}"`);
       expect(result.answer).not.toContain("secret");
       expect(mocks.prisma.question.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: "completed" }) }));
       expect(mocks.prisma.question.update.mock.calls.some(([args]) => args.data.status === "failed")).toBe(false);
@@ -235,19 +239,24 @@ describe("入口与部分证据保留", () => {
     expect(mocks.toolResults).toHaveLength(2);
     expect(mocks.toolResults.every((row) => row.outcome === "unavailable" && row.nonFatal)).toBe(true);
     expect(mocks.synthesis).toContain("Adjust 网络不可用");
-    expect(mocks.synthesis).toContain("Google Ads 拒绝访问");
+    expect(mocks.synthesis).toContain("不存在");
     expect(mocks.synthesis).not.toContain('"installs":0');
   });
 
-  it("Adjust 失败时仍保留 Google 的成功数据", async () => {
+  it("Adjust 失败时仍保留 Google（GA4）的成功数据", async () => {
     vi.mocked(fetch).mockRejectedValue(new Error("Adjust 网络不可用"));
-    mocks.ads.mockImplementation(async ({ data }: { data?: { query?: string } }) => ({ data: { results: data?.query?.includes("FROM customer LIMIT")
-      ? [{ customer: { id: "1234567890", manager: false } }]
-      : [{ campaign: { id: "42", name: "可用活动", status: "ENABLED" } }] } }));
+    mocks.protocol = "ga4";
+    sources[1]!.apiConfig = ga4SourceConfig("123456789");
+    mocks.ga4.mockResolvedValue([{
+      dimensionHeaders: [{ name: "sessionSourceMedium" }],
+      metricHeaders: [{ name: "activeUsers" }],
+      rows: [{ dimensionValues: [{ value: "可用渠道" }], metricValues: [{ value: "42" }] }],
+      rowCount: 1,
+    }]);
     const result = await runAskTask({ question: "查询两个数据源" }, actor);
     expect(result.status).toBe("completed");
-    expect(mocks.toolResults.find((row) => row.sourceName === "Google")).toMatchObject({ outcome: "success", rows: [{ id: "42" }] });
-    expect(mocks.synthesis).toContain("可用活动");
+    expect(mocks.toolResults.find((row) => row.sourceName === "Google")).toMatchObject({ outcome: "success" });
+    expect(mocks.synthesis).toContain("可用渠道");
     expect(mocks.synthesis).toContain("Adjust 网络不可用");
   });
 });

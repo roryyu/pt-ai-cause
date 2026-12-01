@@ -1,6 +1,7 @@
 import { dailyChart } from "./daily-chart";
 import { resolveDataSource } from "@/lib/server/connectors/datasources";
-import { readGoogleAdsReport, type GoogleAdsReportScope } from "@/lib/server/connectors/google-ads";
+import type { GoogleAdsReportScope } from "@/lib/server/connectors/google-ads";
+import { readGoogleAdsLocalReport } from "@/lib/server/integrations/google-ads-report";
 import { prisma } from "@/lib/db";
 import { newId } from "@/lib/server/ids";
 import { runAgentWorkflow } from "@/lib/server/agents/supervisor";
@@ -56,16 +57,17 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
 async function finishGoogleAdsAsk(scope: GoogleAdsReportScope, questionId: string, includeDailyChart?: boolean, reportSourceId?: string): Promise<AskTaskResult> {
   const start = Date.now();
   const source = reportSourceId ? await resolveDataSource(reportSourceId) : null;
-  if (!source?.apiConfig || source.type !== "api" || source.builtin) {
+  if (!source?.apiConfig || source.type !== "api" || source.builtin || source.apiConfig.protocol !== "google_ads") {
     throw new Error("当前服务未开通该 Google Ads 报表范围");
   }
-  const { report, days } = await readGoogleAdsReport(source.apiConfig, scope);
+  // 数据已切本地落地表（T+1 同步）：sourceId 仅用于服务开通校验，取数不再直连 API
+  const { report, days } = await readGoogleAdsLocalReport(scope);
   const window = `${scope.startDate} 至 ${scope.endDate}（${report.timeZone}）`;
   const answer = report.status === "complete"
     ? `${window}，Google Ads 广告系列 ${scope.campaignId}：花费 ${report.totals.spendMicros} 微${report.currency}，展示 ${report.totals.impressions} 次，点击 ${report.totals.clicks} 次。`
     : report.status === "empty"
       ? `${window}，Google Ads 未返回该系列的投放记录。`
-      : `${window}，Google Ads 报表数据不完整，暂无法汇总。`;
+      : `${window}，Google Ads 报表数据不完整（本地同步尚未覆盖该区间，数据 T+1），暂无法汇总；可补同步（POST /api/v1/syncs/google-ads）后重试。`;
   const elapsedMs = Date.now() - start;
   const tables: TablePayload[] = days.length ? [{ title: `Google Ads 每日实绩（花费单位：微${report.currency}）`,
     columns: ["date", "spendMicros", "impressions", "clicks"], rows: days }] : [];

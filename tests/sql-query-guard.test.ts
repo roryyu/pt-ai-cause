@@ -44,12 +44,13 @@ vi.mock("@/lib/server/connectors/deadline", () => ({
   API_QUERY_TIMEOUT_MS: 30000,
 }));
 
-import { createSqlQueryTool } from "@/lib/server/agents/tools";
+import { createSqlQueryTool, createInspectSchemaTool } from "@/lib/server/agents/tools";
 import { createRunContext } from "@/lib/server/agents/events";
-import { executeReadOnlyQuery } from "@/lib/server/connectors/postgres";
+import { executeReadOnlyQuery, introspectSchema } from "@/lib/server/connectors/postgres";
 import type { SemanticModelDef } from "@/lib/server/semantic/semantic-query";
 
 const queryMock = vi.mocked(executeReadOnlyQuery);
+const introspectMock = vi.mocked(introspectSchema);
 
 const ADJUST_MODEL: SemanticModelDef = {
   id: "semantic_model_adjust_daily",
@@ -84,7 +85,9 @@ function makeCtx() {
 
 beforeEach(() => {
   envMock.ADJUST_QUERY_CACHE_ENABLED = false;
+  envMock.ASK_LOCAL_SQL_ENABLED = true;
   queryMock.mockClear();
+  introspectMock.mockResolvedValue([]);
 });
 
 describe("sql_query 护栏（Adjust 数据落地开关关闭）", () => {
@@ -119,5 +122,69 @@ describe("sql_query 护栏（Adjust 数据落地开关关闭）", () => {
     const parsed = JSON.parse(out as string);
     expect(parsed.error).toBeUndefined();
     expect(queryMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("sql_query 受限模式（ASK_LOCAL_SQL_ENABLED=false，仅白名单表豁免）", () => {
+  beforeEach(() => {
+    envMock.ASK_LOCAL_SQL_ENABLED = false;
+    introspectMock.mockResolvedValue([
+      { table: "google_ads_daily_metrics", columns: [{ name: "clicks", dataType: "bigint" }] },
+      { table: "channel_daily_metrics", columns: [{ name: "clicks", dataType: "bigint" }] },
+    ] as never);
+  });
+
+  it("白名单表 google_ads_daily_metrics 放行，正常执行本地 SQL", async () => {
+    const ctx = makeCtx();
+    const out = await createSqlQueryTool(ctx).invoke({
+      sql: "SELECT stat_date, SUM(clicks) AS clicks FROM data.google_ads_daily_metrics GROUP BY 1 ORDER BY 1",
+    });
+    const parsed = JSON.parse(out as string);
+    expect(parsed.error).toBeUndefined();
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    expect(ctx.dataFindings.sql).toHaveLength(1);
+  });
+
+  it("非白名单本地表被拒绝，不执行 SQL", async () => {
+    const ctx = makeCtx();
+    const out = await createSqlQueryTool(ctx).invoke({
+      sql: "SELECT SUM(clicks) FROM data.channel_daily_metrics",
+    });
+    const parsed = JSON.parse(out as string);
+    expect(parsed.error).toContain("仅开放");
+    expect(parsed.error).toContain("google_ads_daily_metrics");
+    expect(queryMock).not.toHaveBeenCalled();
+    expect(ctx.dataFindings.sql).toHaveLength(0);
+  });
+
+  it("引用白名单表但跨 schema（cause.*）被拒绝", async () => {
+    const ctx = makeCtx();
+    const out = await createSqlQueryTool(ctx).invoke({
+      sql: "SELECT g.clicks FROM data.google_ads_daily_metrics g JOIN cause.users u ON true",
+    });
+    const parsed = JSON.parse(out as string);
+    expect(parsed.error).toContain("跨 schema");
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("白名单表 JOIN 其他 data 表被拒绝（逐一拦截非白名单表）", async () => {
+    const ctx = makeCtx();
+    const out = await createSqlQueryTool(ctx).invoke({
+      sql: "SELECT g.stat_date FROM data.google_ads_daily_metrics g JOIN data.channel_daily_metrics c ON g.stat_date = c.stat_date",
+    });
+    const parsed = JSON.parse(out as string);
+    expect(parsed.error).toContain("channel_daily_metrics");
+    expect(parsed.error).toContain("不可查询");
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("inspect_schema 受限模式仅暴露白名单表，其他表不可见", async () => {
+    const ctx = makeCtx();
+    const overview = JSON.parse(await createInspectSchemaTool(ctx).invoke({}) as string);
+    expect(overview.map((t: { table: string }) => t.table)).toEqual(["google_ads_daily_metrics"]);
+    const denied = JSON.parse(await createInspectSchemaTool(ctx).invoke({ table: "channel_daily_metrics" }) as string);
+    expect(denied.error).toContain("不可查询");
+    const allowed = JSON.parse(await createInspectSchemaTool(ctx).invoke({ table: "google_ads_daily_metrics" }) as string);
+    expect(allowed.table).toBe("google_ads_daily_metrics");
   });
 });

@@ -282,12 +282,15 @@ describe("缓存、诊断与工作流集成", () => {
     expect(response.status).toBe(401);
     expect(sdk.request).not.toHaveBeenCalled();
   });
-  it("网页与 MCP 共用 Agent 工具识别 Google Ads，无需属性 ID", async () => {
+  it("Google Ads 源已切本地落地表：不再装配进 query_api_source，源清单指向本地表", async () => {
     const context = createRunContext({ questionId: "ads-task", question: "列出 campaign", sink: () => undefined });
     const tool = createApiSourceTool(context, [source]);
     const output = await tool.invoke({ sourceId: source.id, method: "POST", path: "campaigns", body: "{}" });
-    expect(JSON.parse(String(output))).toMatchObject({ status: 200, sourceId: source.id, operation: "campaigns" });
-    expect(externalSourcesSummary([source])).toContain("不需要 Property ID");
+    expect(JSON.parse(String(output))).toMatchObject({ error: expect.stringContaining("不存在"), outcome: "unavailable", nonFatal: true });
+    expect(sdk.request).not.toHaveBeenCalled();
+    const summary = externalSourcesSummary([source]);
+    expect(summary).toContain("data.google_ads_daily_metrics");
+    expect(summary).toContain("不再经 query_api_source 直查");
   });
 });
 

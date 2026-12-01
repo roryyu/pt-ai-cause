@@ -8,7 +8,7 @@ import {
   createRunOperatorTool, createSqlQueryTool, createInspectSchemaTool, createShowTableTool, createGenerateChartTool,
   createWebSearchTool, createFetchPageTool, createRecordFindingTool,
   createApiSourceTool, createMcpSourceTool, externalSourcesSummary,
-  runtimeRunOperatorToolDescription, runtimeTablesHint,
+  runtimeRunOperatorToolDescription, runtimeTablesHint, googleAdsLocalModelExists,
 } from "./tools";
 import type { AgentRunContext } from "./events";
 import { nextStepId } from "./events";
@@ -60,21 +60,23 @@ export async function runDataAnalystWorker(ctx: AgentRunContext): Promise<string
   const llm = getChatModel();
 
   // 外部数据源与运行时语义模型（内置 + DB 自定义）：数据字典与算子目录全量注入
-  const [externalSources, operatorDescription, tablesHint] = await Promise.all([
+  const [externalSources, operatorDescription, tablesHint, googleAdsLocal] = await Promise.all([
     loadExternalSources(),
     runtimeRunOperatorToolDescription(),
     runtimeTablesHint(),
+    googleAdsLocalModelExists(),
   ]);
-  const apiSources = externalSources.filter((s) => s.type === "api");
+  // Google Ads 源已切本地落地表：不再装配进 query_api_source（工具内部也会过滤，双重保险）
+  const apiSources = externalSources.filter((s) => s.type === "api" && s.apiConfig?.protocol !== "google_ads");
 
   const tools: StructuredToolInterface[] = [
     createRunOperatorTool(ctx, operatorDescription),
     createShowTableTool(ctx),
     createGenerateChartTool(ctx),
   ];
-  // 本地 SQL 通路开关（ASK_LOCAL_SQL_ENABLED）：关闭时不装配 sql_query/inspect_schema，
-  // 算子本地 SQL 路径亦被护栏拒绝，/ask 仅经 API 数据源取数；本地同步数据恢复后再置 true 恢复
-  if (env.ASK_LOCAL_SQL_ENABLED) {
+  // 本地 SQL 通路开关（ASK_LOCAL_SQL_ENABLED）：关闭时仅对已同步落地白名单表（Google Ads）
+  // 装配受限 sql_query/inspect_schema（工具内部按 env 拦截非白名单表）；其余本地表仍不可查
+  if (env.ASK_LOCAL_SQL_ENABLED || googleAdsLocal) {
     tools.push(createSqlQueryTool(ctx), createInspectSchemaTool(ctx));
   }
   if (apiSources.length > 0) tools.push(createApiSourceTool(ctx, apiSources));
@@ -87,7 +89,7 @@ export async function runDataAnalystWorker(ctx: AgentRunContext): Promise<string
     llm,
     tools,
     // 当前时间由程序注入：相对时间（近一周/昨天等）须换算成具体日期区间后再取数
-    prompt: buildDataAnalystPrompt(tablesHint, env.ASK_LOCAL_SQL_ENABLED) + externalBlock + `\n\n${currentTimeContextBlock()}`,
+    prompt: buildDataAnalystPrompt(tablesHint, env.ASK_LOCAL_SQL_ENABLED, googleAdsLocal) + externalBlock + `\n\n${currentTimeContextBlock()}`,
   });
 
   const messages: Array<{ role: "user"; content: string }> = [
@@ -133,9 +135,9 @@ export async function runResearchWorker(ctx: AgentRunContext, critiqueIssues: st
     status: "running",
   });
 
-  // 已注册的外部数据源（api / mcp）：存在时动态扩展工具集与提示词
+  // 已注册的外部数据源（api / mcp）：存在时动态扩展工具集与提示词；Google Ads 已切本地表，不进 API 直查工具
   const externalSources = await loadExternalSources();
-  const apiSources = externalSources.filter((s) => s.type === "api");
+  const apiSources = externalSources.filter((s) => s.type === "api" && s.apiConfig?.protocol !== "google_ads");
   const mcpSources = externalSources.filter((s) => s.type === "mcp");
 
   const tools: StructuredToolInterface[] = [
