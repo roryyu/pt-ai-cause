@@ -21,7 +21,10 @@
  *    线上由 Prisma 迁移 20261201105000_google_ads_daily_metrics 建表（db:deploy），
  *    本模块 ensureTable 为同构 DDL 兜底（开发/CLI 直跑无需先迁移）
  * 4. 按天分块 GAQL `FROM campaign WHERE segments.date = 'YYYY-MM-DD'`（v26 固定页 10000 行，
- *    nextPageToken 翻页；429/5xx/网络异常指数退避重试）→ 幂等 upsert
+ *    nextPageToken 翻页；429/5xx/网络异常指数退避重试）→ 幂等 upsert；
+ *    另按 segments.conversion_action 分段拉 Firstdeposit-s2s / Register-s2s 两个 S2S 事件的
+ *    all_conversions 次数（2026-12-02 活体探针验证），按 Campaign 并入当日行落
+ *    firstdeposit_s2s / register_s2s 两列
  * 5. 挂载语义模型「Google Ads 投放日指标」（cause.semantic_models）
  * 6. 补录 Google Ads 口径指标定义（cause.metrics，ON CONFLICT 幂等）
  *
@@ -102,12 +105,24 @@ const COLUMN_SOURCES: ReadonlyArray<{ col: string; field: string; kind: "dim" | 
   { col: "content_impression_share", field: "metrics.content_impression_share", kind: "num" },
   { col: "content_budget_lost_impression_share", field: "metrics.content_budget_lost_impression_share", kind: "num" },
   { col: "content_rank_lost_impression_share", field: "metrics.content_rank_lost_impression_share", kind: "num" },
+  // 事件转化次数（合成列：由 mergeEventCounts 注入 eventMetrics，不在日报 GAQL SELECT 里）
+  { col: "firstdeposit_s2s", field: "eventMetrics.firstdepositS2s", kind: "num" },
+  { col: "register_s2s", field: "eventMetrics.registerS2s", kind: "num" },
 ];
+/**
+ * 事件转化动作（S2S 回传，账户 9418580384 转化跟踪账户即自身）。
+ * 次数口径取 all_conversions（匹配到广告互动的回传事件全量，用户 2026-12-02 确认；
+ * conversions 仅出价资格子集，注册两者差约 40 倍）。
+ */
+export const EVENT_ACTIONS = [
+  { id: "7350359503", key: "firstdepositS2s", name: "Firstdeposit-s2s" },
+  { id: "7336832633", key: "registerS2s", name: "Register-s2s" },
+] as const;
 /** 主键维度列数（前 3 列为 ON CONFLICT 目标） */
 const DIM_COUNT = 3;
 const INSERT_COLS = COLUMN_SOURCES.map((c) => c.col);
-/** GAQL SELECT 字段集（同源双列去重；导出供测试核对） */
-export const GOOGLE_ADS_SYNC_FIELDS = [...new Set(COLUMN_SOURCES.map((c) => c.field))];
+/** GAQL 字段集（同源双列去重；排除事件合成列；导出供测试核对） */
+export const GOOGLE_ADS_SYNC_FIELDS = [...new Set(COLUMN_SOURCES.filter((c) => !c.field.startsWith("eventMetrics.")).map((c) => c.field))];
 
 /** 同步配置错误（数据源未注册/缺账户 ID/经理账户等，调用方映射为 503） */
 export class GoogleAdsSyncConfigError extends Error {
@@ -205,6 +220,14 @@ export function buildDailyQuery(date: string): string {
   return `SELECT ${GOOGLE_ADS_SYNC_FIELDS.join(", ")} FROM campaign WHERE segments.date = '${date}'`;
 }
 
+/** 单日事件转化 GAQL：按转化动作分段取 all_conversions（资源名按账户自身转化跟踪账户拼接） */
+export function buildEventQuery(date: string, customerId: string): string {
+  if (!ABS_DATE_RE.test(date)) throw new Error(`非法日期（需 YYYY-MM-DD）：${date}`);
+  if (!/^\d{10}$/.test(customerId)) throw new Error(`非法账户 ID（需 10 位数字）：${customerId}`);
+  const resources = EVENT_ACTIONS.map((a) => `'customers/${customerId}/conversionActions/${a.id}'`).join(", ");
+  return `SELECT segments.date, campaign.id, segments.conversion_action, metrics.all_conversions FROM campaign WHERE segments.date = '${date}' AND segments.conversion_action IN (${resources})`;
+}
+
 /** GAQL 字段路径 → 响应对象取值（snake_case 段转 camelCase，如 metrics.cost_micros → metrics.costMicros） */
 function fieldValue(row: Record<string, unknown>, field: string): unknown {
   let cur: unknown = row;
@@ -214,6 +237,30 @@ function fieldValue(row: Record<string, unknown>, field: string): unknown {
     cur = (cur as Record<string, unknown>)[key];
   }
   return cur;
+}
+
+/**
+ * 事件分段行按 Campaign 聚合后注入日报行（eventMetrics 合成字段，供 rowToValues 落两列）。
+ * 有事件但无日报行的 Campaign 补最小主键行（转化归因到互动日，正常必有日报行，此为兜底防丢次数）。
+ */
+export function mergeEventCounts(dailyRows: Array<Record<string, unknown>>, eventRows: Array<Record<string, unknown>>, date: string, customerId: string): Array<Record<string, unknown>> {
+  const byCampaign = new Map<string, Record<string, number>>();
+  for (const r of eventRows) {
+    const campaignId = String(fieldValue(r, "campaign.id") ?? "");
+    const resource = String(fieldValue(r, "segments.conversion_action") ?? "");
+    const action = EVENT_ACTIONS.find((a) => resource.endsWith(`/conversionActions/${a.id}`));
+    if (!campaignId || !action) continue;
+    const n = Number(fieldValue(r, "metrics.all_conversions") ?? 0);
+    const bucket = byCampaign.get(campaignId) ?? {};
+    bucket[action.key] = (bucket[action.key] ?? 0) + (Number.isFinite(n) ? n : 0);
+    byCampaign.set(campaignId, bucket);
+  }
+  const rows: Array<Record<string, unknown>> = dailyRows.map((r) => ({ ...r, eventMetrics: byCampaign.get(String(fieldValue(r, "campaign.id") ?? "")) ?? {} }));
+  const seen = new Set(dailyRows.map((r) => String(fieldValue(r, "campaign.id") ?? "")));
+  for (const [campaignId, bucket] of byCampaign) {
+    if (!seen.has(campaignId)) rows.push({ segments: { date }, customer: { id: customerId }, campaign: { id: campaignId }, eventMetrics: bucket });
+  }
+  return rows;
 }
 
 /** GAQL 响应行 → 按 COLUMN_SOURCES 顺序的落库值数组（缺失指标记 0，属性缺失记空串） */
@@ -375,10 +422,15 @@ async function ensureTable(): Promise<void> {
       content_impression_share             NUMERIC(12,8) NOT NULL DEFAULT 0,
       content_budget_lost_impression_share NUMERIC(12,8) NOT NULL DEFAULT 0,
       content_rank_lost_impression_share   NUMERIC(12,8) NOT NULL DEFAULT 0,
+      firstdeposit_s2s                     NUMERIC(18,4) NOT NULL DEFAULT 0,
+      register_s2s                         NUMERIC(18,4) NOT NULL DEFAULT 0,
       synced_at                            TIMESTAMPTZ NOT NULL DEFAULT now(),
       PRIMARY KEY (stat_date, customer_id, campaign_id)
     )
   `);
+  // 存量表补事件列（与迁移 20261202110000_google_ads_event_conversions 同构）
+  await prisma.$executeRawUnsafe(`ALTER TABLE ${TABLE} ADD COLUMN IF NOT EXISTS firstdeposit_s2s NUMERIC(18,4) NOT NULL DEFAULT 0`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE ${TABLE} ADD COLUMN IF NOT EXISTS register_s2s NUMERIC(18,4) NOT NULL DEFAULT 0`);
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadm_campaign ON ${TABLE}(campaign_id)`);
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadm_customer ON ${TABLE}(customer_id)`);
 }
@@ -470,8 +522,11 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     for (const date of dates) {
       try {
         const rows = await searchAll(auth, account.id, loginCustomerId, buildDailyQuery(date));
+        // 事件转化次数（Firstdeposit-s2s / Register-s2s 的 all_conversions），按 Campaign 并入日报行
+        const eventRows = await searchAll(auth, account.id, loginCustomerId, buildEventQuery(date, account.id));
+        const merged = mergeEventCounts(rows, eventRows, date, account.id);
         // 主键关键列缺失的行剔除（正常响应必含 segments.date / campaign.id）
-        const valid = rows.filter((r) => fieldValue(r, "segments.date") && fieldValue(r, "campaign.id"));
+        const valid = merged.filter((r) => fieldValue(r, "segments.date") && fieldValue(r, "campaign.id"));
         if (valid.length === 0) {
           log(`   ${account.id}/${date}：无数据行（Google 省略无指标日），跳过`);
           continue;
@@ -507,6 +562,8 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
       { id: "conversions_value", name: "转化价值", column: "conversions_value", agg: "sum", unit: "账户币种", description: "计入「转化」列的转化价值" },
       { id: "all_conversions", name: "全部转化数", column: "all_conversions", agg: "sum", unit: "次", description: "全部转化（含未计入「转化」列的动作）" },
       { id: "all_conversions_value", name: "全部转化价值", column: "all_conversions_value", agg: "sum", unit: "账户币种", description: "全部转化价值" },
+      { id: "firstdeposit_s2s", name: "首充次数（购买 / Firstdeposit-s2s）", column: "firstdeposit_s2s", agg: "sum", unit: "次", description: "业务别称「购买」（Google 类别 PURCHASE）。转化动作 Firstdeposit-s2s(7350359503) 的 all_conversions：匹配到广告互动的回传事件全量（可含小数归因信用）" },
+      { id: "register_s2s", name: "注册次数（Register-s2s）", column: "register_s2s", agg: "sum", unit: "次", description: "转化动作 Register-s2s(7336832633) 的 all_conversions：匹配到广告互动的回传事件全量（可含小数归因信用）" },
       { id: "cross_device_conversions", name: "跨设备转化", column: "cross_device_conversions", agg: "sum", unit: "次", description: "跨设备归因转化数" },
       { id: "view_through_conversions", name: "浏览转化", column: "view_through_conversions", agg: "sum", unit: "次", description: "浏览归因转化数" },
       { id: "interactions", name: "互动数", column: "interactions", agg: "sum", unit: "次", description: "主要用户互动数（点击/视频互动等）" },
@@ -514,14 +571,38 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
       { id: "video_trueview_views", name: "视频观看数", column: "video_trueview_views", agg: "sum", unit: "次", description: "TrueView 视频观看数" },
       { id: "invalid_clicks", name: "无效点击", column: "invalid_clicks", agg: "sum", unit: "次", description: "Google 判定的无效点击数" },
       { id: "active_view_impressions", name: "可见展示", column: "active_view_impressions", agg: "sum", unit: "次", description: "Active View 可见展示数" },
-      { id: "ctr", name: "点击率", column: "ctr", agg: "avg", unit: "%", description: "点击/展示（0~1 比例，跨行汇总建议用 SUM(clicks)/SUM(impressions)）" },
+      { id: "ctr", name: "点击率（CTR）", column: "ctr", agg: "avg", unit: "%", description: "点击/展示（0~1 比例，跨行汇总建议用 SUM(clicks)/SUM(impressions)）" },
       { id: "average_cpc", name: "平均CPC", column: "average_cpc", agg: "avg", unit: "账户币种", description: "平均每次点击费用（账户币种）" },
+      { id: "average_cpm", name: "平均CPM", column: "average_cpm", agg: "avg", unit: "账户币种", description: "千次展示费用（账户币种；跨行汇总建议 SUM(cost)/SUM(impressions)*1000）" },
+      { id: "budget_amount", name: "Campaign 日预算", column: "budget_amount", agg: "avg", unit: "账户币种", description: "Campaign 日预算快照（账户币种）；跨日求和会重复计数，建议按单日查询或取 avg/max" },
+      { id: "interaction_rate", name: "互动率", column: "interaction_rate", agg: "avg", unit: "%", description: "互动/展示（0~1 比例，行均值为近似；精确值用 SUM(interactions)/SUM(impressions)）" },
+      { id: "cost_per_conversion", name: "CPA（单次转化成本）", column: "cost_per_conversion", agg: "avg", unit: "账户币种", description: "花费/转化（Google 官方 CPA 口径，锚定「转化」列；行均值为近似，精确值用 SUM(cost)/SUM(conversions)）" },
+      { id: "cost_per_all_conversions", name: "单次全部转化成本", column: "cost_per_all_conversions", agg: "avg", unit: "账户币种", description: "花费/全部转化（所有转化口径，非官方 CPA；行均值为近似，精确值用 SUM(cost)/SUM(all_conversions)）" },
+      { id: "value_per_conversion", name: "单次转化价值", column: "value_per_conversion", agg: "avg", unit: "账户币种", description: "转化价值/转化（行均值为近似；精确值用 SUM(conversions_value)/SUM(conversions)）" },
+      { id: "value_per_all_conversions", name: "单次全部转化价值", column: "value_per_all_conversions", agg: "avg", unit: "账户币种", description: "全部转化价值/全部转化（行均值为近似）" },
+      { id: "invalid_click_rate", name: "无效点击率", column: "invalid_click_rate", agg: "avg", unit: "%", description: "无效点击/点击（0~1 比例，行均值为近似；精确值用 SUM(invalid_clicks)/SUM(clicks)）" },
+      { id: "active_view_measurable_impressions", name: "可见可衡量展示", column: "active_view_measurable_impressions", agg: "sum", unit: "次", description: "Active View 可衡量展示数" },
+      { id: "active_view_measurability", name: "展示可衡量率", column: "active_view_measurability", agg: "avg", unit: "%", description: "可衡量展示/展示（0~1 比例，行均值为近似）" },
+      { id: "absolute_top_impression_percentage", name: "绝对首位展示占比", column: "absolute_top_impression_percentage", agg: "avg", unit: "%", description: "展示在绝对首位的比例（0~1，行均值为近似；搜索广告系列适用）" },
+      { id: "top_impression_percentage", name: "首位展示占比", column: "top_impression_percentage", agg: "avg", unit: "%", description: "展示在任意首位的比例（0~1，行均值为近似；搜索广告系列适用）" },
+      { id: "search_impression_share", name: "搜索展示份额", column: "search_impression_share", agg: "avg", unit: "%", description: "搜索展示/符合条件展示（0~1，行均值为近似；App 广告系列无值落 0）" },
+      { id: "search_budget_lost_impression_share", name: "搜索预算错失份额", column: "search_budget_lost_impression_share", agg: "avg", unit: "%", description: "因预算错失的搜索展示份额（0~1，行均值为近似）" },
+      { id: "search_rank_lost_impression_share", name: "搜索排名错失份额", column: "search_rank_lost_impression_share", agg: "avg", unit: "%", description: "因广告排名错失的搜索展示份额（0~1，行均值为近似）" },
+      { id: "search_click_share", name: "搜索点击份额", column: "search_click_share", agg: "avg", unit: "%", description: "实际点击/预估符合条件点击（0~1，行均值为近似）" },
+      { id: "content_impression_share", name: "展示网络展示份额", column: "content_impression_share", agg: "avg", unit: "%", description: "展示网络展示份额（0~1，行均值为近似）" },
+      { id: "content_budget_lost_impression_share", name: "展示网络预算错失份额", column: "content_budget_lost_impression_share", agg: "avg", unit: "%", description: "因预算错失的展示网络展示份额（0~1，行均值为近似）" },
+      { id: "content_rank_lost_impression_share", name: "展示网络排名错失份额", column: "content_rank_lost_impression_share", agg: "avg", unit: "%", description: "因广告排名错失的展示网络展示份额（0~1，行均值为近似）" },
     ],
     dimensions: [
       { id: "campaign_id", name: "Campaign ID", column: "campaign_id", description: "Google Ads Campaign ID" },
       { id: "campaign_name", name: "Campaign 名称", column: "campaign_name", description: "广告系列名称" },
       { id: "campaign_status", name: "Campaign 状态", column: "campaign_status", description: "ENABLED/PAUSED/REMOVED" },
       { id: "advertising_channel_type", name: "投放渠道类型", column: "advertising_channel_type", description: "SEARCH/DISPLAY/MULTI_CHANNEL 等" },
+      { id: "advertising_channel_sub_type", name: "投放渠道子类型", column: "advertising_channel_sub_type", description: "APP_CAMPAIGN/SHOPPING 等（无子类型为空串）" },
+      { id: "bidding_strategy_type", name: "出价策略类型", column: "bidding_strategy_type", description: "TARGET_CPA/TARGET_ROAS/MAXIMIZE_CONVERSIONS 等" },
+      { id: "time_zone", name: "账户时区", column: "time_zone", description: "stat_date 的报表时区（如 Asia/Shanghai）" },
+      { id: "campaign_start_date_time", name: "Campaign 开始时间", column: "campaign_start_date_time", description: "广告系列开始时间（文本快照）" },
+      { id: "campaign_end_date_time", name: "Campaign 结束时间", column: "campaign_end_date_time", description: "广告系列结束时间（文本快照，未设置为空串）" },
       { id: "customer_id", name: "客户账户 ID", column: "customer_id", description: "Google Ads 客户账户 ID（10 位）" },
       { id: "customer_name", name: "客户账户名", column: "customer_name", description: "投放账户名称" },
       { id: "currency_code", name: "账户币种", column: "currency_code", description: "账户结算币种（ISO 4217，如 USD）" },
@@ -546,6 +627,8 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     ["metric_gads_cost", "Google Ads 广告花费", "账户币种花费（币种见 currency_code 列）", "SUM(cost)", "账户币种"],
     ["metric_gads_conversions", "Google Ads 转化数", "计入「转化」列的转化数（回传有延迟）", "SUM(conversions)", "次"],
     ["metric_gads_all_conversions", "Google Ads 全部转化数", "全部转化（含未计入「转化」列的动作）", "SUM(all_conversions)", "次"],
+    ["metric_gads_firstdeposit_s2s", "Google Ads 首充次数（Firstdeposit-s2s）", "转化动作 Firstdeposit-s2s(7350359503) 的 all_conversions 事件次数", "SUM(firstdeposit_s2s)", "次"],
+    ["metric_gads_register_s2s", "Google Ads 注册次数（Register-s2s）", "转化动作 Register-s2s(7336832633) 的 all_conversions 事件次数", "SUM(register_s2s)", "次"],
     ["metric_gads_conversions_value", "Google Ads 转化价值", "计入「转化」列的转化价值", "SUM(conversions_value)", "账户币种"],
     ["metric_gads_video_views", "Google Ads 视频观看数", "TrueView 视频观看数", "SUM(video_trueview_views)", "次"],
     ["metric_gads_invalid_clicks", "Google Ads 无效点击", "Google 判定的无效点击数", "SUM(invalid_clicks)", "次"],
@@ -553,10 +636,15 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     ["metric_gads_ctr", "Google Ads CTR", "点击率 = 点击 / 展示", "clicks / impressions", "%"],
     ["metric_gads_cpc", "Google Ads 平均CPC", "平均每次点击费用 = 花费 / 点击", "cost / clicks", "账户币种"],
     ["metric_gads_cpm", "Google Ads 平均CPM", "千次展示费用 = 花费 / 展示 × 1000", "cost / impressions * 1000", "账户币种"],
-    ["metric_gads_cvr", "Google Ads 转化率", "转化 / 点击", "conversions / clicks", "%"],
-    ["metric_gads_cost_per_conversion", "Google Ads 单次转化成本", "花费 / 转化", "cost / conversions", "账户币种"],
+    ["metric_gads_cvr", "Google Ads 转化率（CVR）", "转化 / 点击", "conversions / clicks", "%"],
+    // CPA 锚定「转化」列（Google 官方口径，见 support.google.com/google-ads/answer/13278730）；
+    // 旧 metric_gads_cost_per_conversion 同公式冗余，已并入本条（下方 cleanup 删除旧 id）
+    ["metric_gads_cpa", "Google Ads CPA（单次转化成本）", "花费 / 转化", "cost / conversions", "账户币种"],
     ["metric_gads_roas", "Google Ads ROAS", "转化价值 / 花费", "conversions_value / cost", "倍"],
     ["metric_gads_invalid_click_rate", "Google Ads 无效点击率", "无效点击 / 点击", "invalid_clicks / clicks", "%"],
+    ["metric_gads_cost_per_register", "Google Ads 单次注册成本", "花费 / 注册次数（Register-s2s 事件）", "cost / register_s2s", "账户币种"],
+    ["metric_gads_cost_per_firstdeposit", "Google Ads 单次首充成本", "花费 / 首充次数（Firstdeposit-s2s 事件）", "cost / firstdeposit_s2s", "账户币种"],
+    ["metric_gads_register_to_firstdeposit", "Google Ads 注册首充率", "首充次数 / 注册次数（均为 S2S 事件）", "firstdeposit_s2s / register_s2s", "%"],
   ];
   for (const [id, name, desc, formula, unit] of metrics) {
     await prisma.$executeRawUnsafe(
@@ -566,6 +654,8 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
       id, name, desc, formula, unit,
     );
   }
+  // 旧 id 与 metric_gads_cpa 同公式（cost/conversions），已并入 CPA 条目，删除冗余
+  await prisma.$executeRawUnsafe(`DELETE FROM cause.metrics WHERE id = 'metric_gads_cost_per_conversion'`);
 
   // ─── 7. 验证 ──────────────────────────────────────────────────────────────
   log("→ 验证同步结果 ...");

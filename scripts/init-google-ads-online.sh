@@ -9,13 +9,16 @@
 #   --login-customer-id  经理账户（可选；配置后自动枚举其下全部启用客户账号逐个同步）
 #
 # 前置：
-#   1. prisma migrate deploy 已执行（含 20261201105000_google_ads_daily_metrics 迁移）
+#   1. prisma migrate deploy 已执行（含 20261201105000_google_ads_daily_metrics 建表
+#      与 20261202110000_google_ads_event_conversions 事件次数列迁移）
 #   2. .env 已配置 DATABASE_URL 与 GOOGLE_APPLICATION_CREDENTIALS（服务端 ADC 凭据文件）
 #   3. npm ci 已安装依赖（tsx 可用）
 #
 # 行为：
 #   - 数据源按 name+type 幂等注册/刷新，不存任何凭证
 #   - 同步为 upsert（PK stat_date×customer_id×campaign_id），单日失败不阻断整批
+#   - 同步含 Firstdeposit-s2s / Register-s2s 两个 S2S 事件次数（all_conversions 口径，
+#     落 firstdeposit_s2s / register_s2s 列；无该动作的账户落 0）
 #   - 同步完成自动挂载语义模型并补录指标定义，结尾输出库内汇总供核对
 set -euo pipefail
 cd "$(dirname "$0")/.."

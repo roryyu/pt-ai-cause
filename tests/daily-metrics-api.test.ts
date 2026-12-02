@@ -26,7 +26,8 @@ const req = (body: unknown) =>
 const body = { campaigns: [{ name: "计划A", externalId: "23666557148" }], from: "2026-11-01", to: "2026-11-30" };
 const rawRow = (overrides: Record<string, unknown> = {}) => ({
   statDate: "2026-11-20", campaignNetwork: "计划A",
-  cost: 100.5, impressions: 1000, clicks: 50, conversions: 20.4, ...overrides,
+  cost: 100.5, impressions: 1000, clicks: 50, conversions: 20.4,
+  firstdepositS2s: 7.25, registerS2s: 52.5, ...overrides,
 });
 const adjustRow = (overrides: Record<string, unknown> = {}) => ({
   statDate: "2026-11-20", campaignNetwork: "计划A",
@@ -76,6 +77,7 @@ describe("POST /api/v1/daily-metrics", () => {
       statDate: "2026-11-20", campaignNetwork: "计划A",
       cost: 100.5, impressions: 1000, clicks: 50,
       installs: 20, registerCnt: null, firstDepositCnt: null, recallDepositCnt: null,
+      "Firstdeposit-s2s": 7.25, "Register-s2s": 52.5,
     });
     expect(json.data.rows[1].installs).toBeNull();
   });

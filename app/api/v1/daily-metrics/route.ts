@@ -11,6 +11,8 @@ import { prisma } from "@/lib/db";
  * - campaignNetwork：计划名命中入参 name 时回 name，否则回 campaign_id（decision 按名/外部键匹配）；
  * - installs：SUM(conversions) 四舍五入（Google Ads 转化数作为 install/download 结果数，用户确认口径）；
  * - registerCnt：两表均无对应列，恒 null（不补零）。
+ * - Firstdeposit-s2s / Register-s2s：Google Ads S2S 事件次数（同步自转化动作
+ *   7350359503 / 7336832633 的 all_conversions，可含小数归因信用，不取整）。
  * 再查 data.adjust_daily_metrics 按计划×日聚合 installs/first_deposit_cnt/recall_deposit_cnt，
  * null 安全相加拼回 google 行（adjust 表无 campaign_id，仅按计划名匹配；adjust 独有的计划×日不新增行）。
  * 按 campaign_network × stat_date 聚合（跨客户账户同计划求 SUM）；窗口上限 366 天、行数上限 20000。
@@ -40,6 +42,8 @@ interface RawRow {
   impressions: number | null;
   clicks: number | null;
   conversions: number | null;
+  firstdepositS2s: number | null;
+  registerS2s: number | null;
 }
 
 interface AdjustRow {
@@ -62,7 +66,9 @@ export async function POST(request: Request) {
               SUM(cost)::float8 AS cost,
               SUM(impressions)::float8 AS impressions,
               SUM(clicks)::float8 AS clicks,
-              SUM(conversions)::float8 AS conversions
+              SUM(conversions)::float8 AS conversions,
+              SUM(firstdeposit_s2s)::float8 AS "firstdepositS2s",
+              SUM(register_s2s)::float8 AS "registerS2s"
        FROM data.google_ads_daily_metrics
        WHERE stat_date BETWEEN $2::date AND $3::date
          AND (campaign_name = ANY($1::text[]) OR campaign_id = ANY($4::text[]))
@@ -108,6 +114,9 @@ export async function POST(request: Request) {
         registerCnt: null,
         firstDepositCnt: sum(null, adj?.firstDepositCnt),
         recallDepositCnt: sum(null, adj?.recallDepositCnt),
+        // Google Ads S2S 事件次数（all_conversions 口径，可含小数归因信用，不取整）
+        "Firstdeposit-s2s": r.firstdepositS2s,
+        "Register-s2s": r.registerS2s,
       };
     });
     return ok({ rows, window: { from: input.from, to: input.to } });
