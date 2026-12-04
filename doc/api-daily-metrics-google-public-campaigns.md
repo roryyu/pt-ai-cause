@@ -49,7 +49,7 @@
 
 源码：`pt-ai-cause/app/api/v1/daily-metrics-google/route.ts`
 
-直接 SQL 聚合 `data.google_ads_daily_metrics`（秒级），返回语义模型「Google Ads 投放日指标」的全部 **37 个指标**（唯一来源 `GOOGLE_ADS_METRICS`，与 `/ask` 语义层同口径）。
+先 SQL 聚合 `data.google_ads_daily_metrics`（秒级），返回语义模型「Google Ads 投放日指标」的全部 **35 个指标**（唯一来源 `GOOGLE_ADS_METRICS`，与 `/ask` 语义层同口径）；再查事件表 `data.google_ads_daily_event_metrics` 按同键聚合拼接**动态事件列**（key 为 `action_name(action_aliasname)`，值为 `SUM(all_conversions)`，见下方「动态事件列」）。
 
 聚合口径：
 - 按 `campaign_network × stat_date` 分组（跨客户账户同计划求 SUM/AVG）；
@@ -68,35 +68,75 @@
 
 \* 单个 campaign 元素内 `name` / `externalId` 二选一（可都传）。
 
-示例：
+示例（实测入参，2026-12-04 本地验证通过）：
 
 ```json
 {
   "campaigns": [
-    { "name": "App-Install-PH-2026" },
-    { "externalId": "21876543210" }
+    { "name": "XC_iOS", "externalId": "22485333261" }
   ],
-  "from": "2026-11-01",
-  "to": "2026-11-30"
+  "from": "2026-11-04",
+  "to": "2026-11-05"
 }
 ```
 
 ### 成功响应 `data`
 
+真实完整响应行（XC_iOS，2026-11-04；statDate/campaignNetwork + 35 指标 + 该日全部 9 个事件键，无省略）：
+
 ```json
 {
   "rows": [
     {
-      "statDate": "2026-11-01",
-      "campaignNetwork": "App-Install-PH-2026",
-      "impressions": 120345,
-      "clicks": 3210,
-      "cost": 456.78,
-      "ctr": 0.0267,
-      "...": "其余指标列，见下表"
+      "statDate": "2026-11-04",
+      "campaignNetwork": "XC_iOS",
+      "impressions": 36195,
+      "clicks": 2160,
+      "cost": 766.563261,
+      "conversions": 160,
+      "conversions_value": 0,
+      "all_conversions": 503,
+      "all_conversions_value": 343,
+      "cross_device_conversions": 0,
+      "view_through_conversions": 0,
+      "interactions": 11811,
+      "engagements": 9680,
+      "video_trueview_views": 9390,
+      "invalid_clicks": 295,
+      "active_view_impressions": 12378,
+      "ctr": 0.05967675,
+      "average_cpc": 0.35489,
+      "average_cpm": 21.178706,
+      "budget_amount": 1000,
+      "interaction_rate": 0.32631579,
+      "cost_per_conversion": 4.79102,
+      "cost_per_all_conversions": 1.523983,
+      "value_per_conversion": 0,
+      "value_per_all_conversions": 0.681909,
+      "invalid_click_rate": 0.12016293,
+      "active_view_measurable_impressions": 17095,
+      "active_view_measurability": 0.4723028,
+      "absolute_top_impression_percentage": 0.32557454,
+      "top_impression_percentage": 0.73325476,
+      "search_impression_share": 0,
+      "search_budget_lost_impression_share": 0,
+      "search_rank_lost_impression_share": 0,
+      "search_click_share": 0.15486274,
+      "content_impression_share": 0.0999,
+      "content_budget_lost_impression_share": 0.00002012,
+      "content_rank_lost_impression_share": 0.9001,
+      "PlayTime-All Your Gaming Needs (iOS) event_firstdepositbet(其他)": 36,
+      "PlayTime-All Your Gaming Needs (iOS) first_open(下载)": 160,
+      "PlayTime-All Your Gaming Needs (iOS) session_start(其他)": 41,
+      "YouTube follow-on views(YouTube 后续观看)": 1,
+      "com.playmate.playtime (iOS) event_firstbet(加入购物车)": 52,
+      "com.playmate.playtime (iOS) event_register(注册)": 57,
+      "iOS ecommerce_purchase <> FirstDeposit(购买)": 55,
+      "iOS sign_up <>Register(注册)": 48,
+      "iOS subscribe <> Recall deposit(付费订阅)": 53
     }
   ],
-  "window": { "from": "2026-11-01", "to": "2026-11-30" }
+  "window": { "from": "2026-11-04", "to": "2026-11-05" }
 }
 ```
 
@@ -106,9 +146,10 @@
 | --- | --- | --- |
 | `statDate` | string | 统计日期 `YYYY-MM-DD`（按各账户时区） |
 | `campaignNetwork` | string | 计划名命中入参 `name` 时回**计划名**，否则回 **campaign_id**（decision 侧按名/外部键匹配） |
-| 其余 37 列 | number \| null | 指标列名 snake_case 与表列一致；无值为 `null` |
+| 其余 35 列 | number \| null | 指标列名 snake_case 与表列一致；无值为 `null` |
+| 动态事件列 | number \| null | key 为 `action_name(action_aliasname)`（如 `Firstdeposit-s2s(购买)`），值为该键下 `SUM(all_conversions)`；仅有事件的行才出现对应键 |
 
-### 37 个指标列
+### 35 个指标列
 
 | 列名 | 中文名 | 聚合 | 单位 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -119,8 +160,6 @@
 | `conversions_value` | 转化价值 | SUM | 账户币种 | 计入「转化」列的转化价值 |
 | `all_conversions` | 全部转化数 | SUM | 次 | 全部转化（含未计入「转化」列的动作） |
 | `all_conversions_value` | 全部转化价值 | SUM | 账户币种 | 全部转化价值 |
-| `firstdeposit_s2s` | 首充次数（业务别称「购买」） | SUM | 次 | 转化动作 Firstdeposit-s2s(7350359503) 的 all_conversions，可含小数归因信用，不取整 |
-| `register_s2s` | 注册次数 | SUM | 次 | 转化动作 Register-s2s(7336832633) 的 all_conversions，可含小数归因信用，不取整 |
 | `cross_device_conversions` | 跨设备转化 | SUM | 次 | 跨设备归因转化数 |
 | `view_through_conversions` | 浏览转化 | SUM | 次 | 浏览归因转化数 |
 | `interactions` | 互动数 | SUM | 次 | 主要用户互动数（点击/视频互动等） |
@@ -152,6 +191,38 @@
 
 > 率值列虽标注单位 %，实际返回 **0~1 比例**（如 0.0267 表示 2.67%）。金额列为账户币种数值（本接口不返回币种列，币种以 decision Campaign 的 `currency` 或源表 `currency_code` 为准）。
 
+### 动态事件列（转化动作）
+
+固定 35 指标之外，每行按 `campaign_network × stat_date` 拼接事件表 `data.google_ads_daily_event_metrics` 的转化动作次数：
+
+- **key = `action_name(action_aliasname)`**（转化动作名 + 类别中文别称，如 `Firstdeposit-s2s(购买)`、`Register-s2s(注册)`；别称为空时退化为纯 `action_name`，不带空括号。动作会持续新增，key 集合不固定）；
+- **值 = `SUM(all_conversions)`**（匹配广告互动的回传全量口径，含未计入「转化」列的回传，可含小数归因信用，不取整；跨客户账户同计划求和）；
+- 仅当该计划该日有事件数据时才出现对应 key（无事件不补零列）；事件不会新增行，只拼进已有日报行；
+- `action_aliasname` 为事件表按 Google 类别翻译的中文别称（如 PURCHASE→购买、SIGNUP→注册），动作说明可经接口 5（`daily-metrics-google-info`）查询。
+
+实测示例行（XC_iOS，2026-11-04，真实响应；该日 9 个事件动作值合计 503，与 `all_conversions` = 503 一致，可作口径对账依据）：
+
+```json
+{
+  "statDate": "2026-11-04",
+  "campaignNetwork": "XC_iOS",
+  "cost": 766.563261,
+  "conversions": 160,
+  "all_conversions": 503,
+  "PlayTime-All Your Gaming Needs (iOS) event_firstdepositbet(其他)": 36,
+  "PlayTime-All Your Gaming Needs (iOS) first_open(下载)": 160,
+  "PlayTime-All Your Gaming Needs (iOS) session_start(其他)": 41,
+  "YouTube follow-on views(YouTube 后续观看)": 1,
+  "com.playmate.playtime (iOS) event_firstbet(加入购物车)": 52,
+  "com.playmate.playtime (iOS) event_register(注册)": 57,
+  "iOS ecommerce_purchase <> FirstDeposit(购买)": 55,
+  "iOS sign_up <>Register(注册)": 48,
+  "iOS subscribe <> Recall deposit(付费订阅)": 53
+}
+```
+
+> 事件 key 的动作名部分为 Google 转化动作名**原值**（可含空格、括号、`<>` 等字符，前缀如 `PlayTime-All Your Gaming Needs (iOS) ` 是 Firebase 自动命名自带，非接口加工），消费侧按动态键处理，不要硬编码列名。
+
 ### 错误
 
 | HTTP | code | 场景 |
@@ -165,7 +236,7 @@
 
 源码：`pt-ai-cause/app/api/v1/daily-metrics-google-detail/route.ts`
 
-与接口 1 同一张表 `data.google_ads_daily_metrics`，但**不聚合**：按源表主键（`stat_date × customer_id × campaign_id`）逐行返回从 `from` 起的每日明细，每行附带全部维度列 + **37 个指标原值**（列名与口径同 `GOOGLE_ADS_METRICS`，见接口 1 的指标表；率值/单价即当日当账户当计划的原值，无需自行相除）。
+与接口 1 同一张表 `data.google_ads_daily_metrics`，但**不聚合**：按源表主键（`stat_date × customer_id × campaign_id`）逐行返回从 `from` 起的每日明细，每行附带全部维度列 + **35 个指标原值**（列名与口径同 `GOOGLE_ADS_METRICS`，见接口 1 的指标表；率值/单价即当日当账户当计划的原值，无需自行相除）。再查事件表 `data.google_ads_daily_event_metrics` 按同主键拼接**动态事件列**（key 为 `action_name(action_aliasname)`，值为当日当账户当计划的 `all_conversions` 原值，不聚合；仅有事件的行才出现对应键）。
 
 明细口径：
 - 一行 = 一个账户下一个计划的一天（跨客户账户同计划**不会**合并，会出现多行）；
@@ -184,46 +255,86 @@
 
 \* 单个 campaign 元素内 `name` / `externalId` 二选一（可都传）。
 
-示例（只传开始日期，查到今天）：
+示例（只传开始日期，查到今天；实测入参，2026-12-04 本地验证通过）：
 
 ```json
 {
   "campaigns": [
-    { "name": "App-Install-PH-2026" },
-    { "externalId": "21876543210" }
+    { "name": "XC_iOS" }
   ],
-  "from": "2026-11-01"
+  "from": "2026-12-03"
 }
 ```
 
 ### 成功响应 `data`
 
+真实完整响应行（XC_iOS，2026-11-04，入参 `from=2026-11-04, to=2026-11-05`；14 维度列 + 35 指标原值 + 该日全部 9 个事件键，无省略）：
+
 ```json
 {
   "rows": [
     {
-      "statDate": "2026-11-01",
-      "customerId": "1234567890",
-      "customerName": "PH 投放账户",
+      "statDate": "2026-11-04",
+      "customerId": "9418580384",
+      "customerName": "playtime-brand-001",
       "currencyCode": "USD",
-      "timeZone": "Asia/Manila",
-      "campaignId": "21876543210",
-      "campaignName": "App-Install-PH-2026",
-      "campaignNetwork": "App-Install-PH-2026",
+      "timeZone": "Asia/Shanghai",
+      "campaignId": "22485333261",
+      "campaignName": "XC_iOS",
+      "campaignNetwork": "XC_iOS",
       "campaignStatus": "ENABLED",
       "advertisingChannelType": "MULTI_CHANNEL",
       "advertisingChannelSubType": "APP_CAMPAIGN",
       "biddingStrategyType": "TARGET_CPA",
-      "campaignStartDateTime": "2026-10-01 00:00:00",
+      "campaignStartDateTime": "2025-04-28 17:07:50",
       "campaignEndDateTime": "",
-      "impressions": 120345,
-      "clicks": 3210,
-      "cost": 456.78,
-      "ctr": 0.0267,
-      "...": "其余指标列，见接口 1 的 37 个指标表"
+      "impressions": 36195,
+      "clicks": 2160,
+      "cost": 766.563261,
+      "conversions": 160,
+      "conversions_value": 0,
+      "all_conversions": 503,
+      "all_conversions_value": 343,
+      "cross_device_conversions": 0,
+      "view_through_conversions": 0,
+      "interactions": 11811,
+      "engagements": 9680,
+      "video_trueview_views": 9390,
+      "invalid_clicks": 295,
+      "active_view_impressions": 12378,
+      "ctr": 0.05967675,
+      "average_cpc": 0.35489,
+      "average_cpm": 21.178706,
+      "budget_amount": 1000,
+      "interaction_rate": 0.32631579,
+      "cost_per_conversion": 4.79102,
+      "cost_per_all_conversions": 1.523983,
+      "value_per_conversion": 0,
+      "value_per_all_conversions": 0.681909,
+      "invalid_click_rate": 0.12016293,
+      "active_view_measurable_impressions": 17095,
+      "active_view_measurability": 0.4723028,
+      "absolute_top_impression_percentage": 0.32557454,
+      "top_impression_percentage": 0.73325476,
+      "search_impression_share": 0,
+      "search_budget_lost_impression_share": 0,
+      "search_rank_lost_impression_share": 0,
+      "search_click_share": 0.15486274,
+      "content_impression_share": 0.0999,
+      "content_budget_lost_impression_share": 0.00002012,
+      "content_rank_lost_impression_share": 0.9001,
+      "PlayTime-All Your Gaming Needs (iOS) event_firstdepositbet(其他)": 36,
+      "PlayTime-All Your Gaming Needs (iOS) session_start(其他)": 41,
+      "PlayTime-All Your Gaming Needs (iOS) first_open(下载)": 160,
+      "com.playmate.playtime (iOS) event_register(注册)": 57,
+      "com.playmate.playtime (iOS) event_firstbet(加入购物车)": 52,
+      "YouTube follow-on views(YouTube 后续观看)": 1,
+      "iOS ecommerce_purchase <> FirstDeposit(购买)": 55,
+      "iOS subscribe <> Recall deposit(付费订阅)": 53,
+      "iOS sign_up <>Register(注册)": 48
     }
   ],
-  "window": { "from": "2026-11-01", "to": "2026-12-02" }
+  "window": { "from": "2026-11-04", "to": "2026-11-05" }
 }
 ```
 
@@ -245,9 +356,10 @@
 | `biddingStrategyType` | string | 出价策略类型（`TARGET_CPA` / `TARGET_ROAS` 等） |
 | `campaignStartDateTime` | string | 广告系列开始时间（文本快照） |
 | `campaignEndDateTime` | string | 广告系列结束时间（文本快照，未设置为空串） |
-| 其余 37 列 | number \| null | 指标**原值**（不聚合），列名 snake_case 与表列一致，见接口 1 的指标表；无值为 `null` |
+| 其余 35 列 | number \| null | 指标**原值**（不聚合），列名 snake_case 与表列一致，见接口 1 的指标表；无值为 `null` |
+| 动态事件列 | number \| null | key 为 `action_name(action_aliasname)`，值为当日当账户当计划的 `all_conversions` 原值；仅有事件的行才出现对应键 |
 
-> 与接口 1 的差异：接口 1 按 `campaign_network × stat_date` 聚合（跨账户 SUM/AVG，只回 2 个行键 + 37 指标）；本接口逐行直出源表（14 个维度列 + 37 指标原值），适合逐账户核对与自建聚合。
+> 与接口 1 的差异：接口 1 按 `campaign_network × stat_date` 聚合（跨账户 SUM/AVG，只回 2 个行键 + 35 指标 + 事件聚合值）；本接口逐行直出源表（14 个维度列 + 35 指标原值 + 事件原值），适合逐账户核对与自建聚合。
 
 ### 错误
 
@@ -255,6 +367,19 @@
 | --- | --- | --- |
 | 400 | `INVALID_REQUEST` | campaigns 为空/超 50、name 与 externalId 均缺失、日期格式错误、from > to、窗口 > 366 天、JSON 解析失败 |
 | 500 | `INTERNAL_ERROR` | 数据库异常等 |
+
+### 实测记录（2026-12-04，本地 dev :3100，真实同步数据）
+
+接口 1 / 2 均按以下场景实测通过（数据区间 2026-10-01 ~ 2026-12-04 已全量同步）：
+
+| 场景 | 入参要点 | 实测结果 |
+| --- | --- | --- |
+| 名 + 外部键都传 | `XC_iOS` / `22485333261`，11-04 ~ 11-05 | 两接口均 200 各 2 行；`campaignNetwork` 回计划名 `XC_iOS` |
+| 仅 externalId | `22485333261`，单日 | 两接口均 200；`campaignNetwork` 回 `22485333261`（ID 兜底） |
+| 事件口径对账 | XC_iOS 11-04 | 9 个事件键值合计 503 = 该行 `all_conversions`（确认事件值取 `all_conversions` 而非 `conversions`=160） |
+| 明细 `to` 缺省 | `from=2026-12-03` 不传 to | 200，`window.to` 自动补为当天（UTC），返回 2 行 |
+| from > to | `from=11-05, to=11-04` | 400 `INVALID_REQUEST`，不触库 |
+| 多动作计划 | `XC_Search_Competitor`，11-04 ~ 11-05 | 200；事件键 4 个（`Firstdeposit-s2s(购买)` / `Firstdepositbet-s2s(已转化线索)` / `GP_Install(下载)` / `Register-s2s(注册)`），随动作新增自动扩展 |
 
 ---
 
@@ -463,4 +588,4 @@ curl -X POST 'http://localhost:3100/api/v1/daily-metrics-google-info' \
 2. 组装 `campaigns: [{ name } 或 { externalId }]` 调 `POST /api/v1/daily-metrics-google` 查聚合日指标，或调 `POST /api/v1/daily-metrics-google-detail` 查逐账户逐计划每日明细（两者响应行键 `campaignNetwork` 均按名/外部键回匹配；明细接口 `to` 可省略，默认查到今天）；
 3. 需要调整目标/告警阈值时 `POST /api/v1/public/campaigns/:id` 写回 `goal` / `gap`。
 
-*原接口文档基于 2026-12-02 源码核对生成；第 5 节已于 2026-12-04 精简为指标名称及中文名称契约。日指标唯一来源为 `pt-ai-cause/lib/server/integrations/google-ads-sync.ts` 的 `GOOGLE_ADS_METRICS`，字段变更以源码为准。*
+*原接口文档基于 2026-12-02 源码核对生成；第 5 节已于 2026-12-04 精简为指标名称及中文名称契约；第 1/2 节已于 2026-12-04 按真实同步数据实测并更新示例（事件值口径 `all_conversions`，事件键形 `action_name(action_aliasname)`，见第 2 节末实测记录）。日指标唯一来源为 `pt-ai-cause/lib/server/integrations/google-ads-sync.ts` 的 `GOOGLE_ADS_METRICS`，字段变更以源码为准。*

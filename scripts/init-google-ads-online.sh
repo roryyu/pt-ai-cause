@@ -17,8 +17,8 @@
 # 行为：
 #   - 数据源按 name+type 幂等注册/刷新，不存任何凭证
 #   - 同步为 upsert（PK stat_date×customer_id×campaign_id），单日失败不阻断整批
-#   - 同步含 Firstdeposit-s2s / Register-s2s 两个 S2S 事件次数（all_conversions 口径，
-#     落 firstdeposit_s2s / register_s2s 列；无该动作的账户落 0）
+#   - 每日先落日报表，再按转化动作分段拉全部事件落 data.google_ads_daily_event_metrics
+#     （PK stat_date×customer_id×campaign_id×action，conversions / all_conversions 双口径）
 #   - 同步完成自动挂载语义模型并补录指标定义，结尾输出库内汇总供核对
 set -euo pipefail
 cd "$(dirname "$0")/.."

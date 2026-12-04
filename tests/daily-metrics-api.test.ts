@@ -26,17 +26,22 @@ const req = (body: unknown) =>
 const body = { campaigns: [{ name: "计划A", externalId: "23666557148" }], from: "2026-11-01", to: "2026-11-30" };
 const rawRow = (overrides: Record<string, unknown> = {}) => ({
   statDate: "2026-11-20", campaignNetwork: "计划A",
-  cost: 100.5, impressions: 1000, clicks: 50, conversions: 20.4,
-  firstdepositS2s: 7.25, registerS2s: 52.5, ...overrides,
+  cost: 100.5, impressions: 1000, clicks: 50, conversions: 20.4, ...overrides,
+});
+const eventRow = (overrides: Record<string, unknown> = {}) => ({
+  statDate: "2026-11-20", campaignNetwork: "计划A", actionName: "Firstdeposit-s2s", allConversions: 7.25, ...overrides,
 });
 const adjustRow = (overrides: Record<string, unknown> = {}) => ({
   statDate: "2026-11-20", campaignNetwork: "计划A",
   installs: 5, firstDepositCnt: 3, recallDepositCnt: 2, ...overrides,
 });
-// 按 SQL 表名分流：google 查询回 rawRow，adjust 查询默认无数据
-const mockQueries = (google: unknown[], adjust: unknown[]) => {
+// 按 SQL 表名分流：google 日报表回 rawRow，事件表回 S2S 两动作，adjust 查询默认无数据
+const mockQueries = (google: unknown[], adjust: unknown[], events: unknown[] = [eventRow(), eventRow({ actionName: "Register-s2s", allConversions: 52.5 })]) => {
   mocks.prisma.$queryRawUnsafe.mockImplementation((sql: string) =>
-    Promise.resolve(sql.includes("data.adjust_daily_metrics") ? adjust : google),
+    Promise.resolve(
+      sql.includes("data.google_ads_daily_event_metrics") ? events
+        : sql.includes("data.adjust_daily_metrics") ? adjust : google,
+    ),
   );
 };
 
@@ -69,7 +74,7 @@ describe("POST /api/v1/daily-metrics", () => {
     expect(mocks.prisma.$queryRawUnsafe).not.toHaveBeenCalled();
   });
 
-  it("行契约：conversions 四舍五入填 installs，注册恒 null；adjust 无数据时首存/复存 null", async () => {
+  it("行契约：conversions 四舍五入填 installs，注册恒 null；adjust 无数据时首存/复存 null；S2S 事件自事件表", async () => {
     mockQueries([rawRow(), rawRow({ statDate: "2026-11-21", conversions: null })], []);
     const res = await POST(req(body));
     const json = await res.json();
@@ -80,6 +85,9 @@ describe("POST /api/v1/daily-metrics", () => {
       "Firstdeposit-s2s": 7.25, "Register-s2s": 52.5,
     });
     expect(json.data.rows[1].installs).toBeNull();
+    // 无事件行的日期补 0（与旧事件列 DEFAULT 0 行为一致）
+    expect(json.data.rows[1]["Firstdeposit-s2s"]).toBe(0);
+    expect(json.data.rows[1]["Register-s2s"]).toBe(0);
   });
 
   it("adjust 聚合相加拼接：installs 两侧求和、首存/复存填补；adjust 独有日不新增行", async () => {
@@ -95,16 +103,24 @@ describe("POST /api/v1/daily-metrics", () => {
     expect(json.data.rows[1]).toMatchObject({ installs: 0, firstDepositCnt: 0, recallDepositCnt: 0 });
   });
 
-  it("SQL：adjust 查询仅按 name 匹配 + 同窗口；无 name 入参时跳过 adjust", async () => {
+  it("SQL：事件表按 action_name 取 all_conversions；adjust 查询仅按 name 匹配 + 同窗口；无 name 入参时跳过 adjust", async () => {
     await POST(req(body));
-    const call = mocks.prisma.$queryRawUnsafe.mock.calls[1]!;
+    const eventCall = mocks.prisma.$queryRawUnsafe.mock.calls[1]!;
+    expect(eventCall[0] as string).toContain("data.google_ads_daily_event_metrics");
+    expect(eventCall[0] as string).toContain("SUM(all_conversions)::float8");
+    expect(eventCall[0] as string).toContain("action_name IN ('Firstdeposit-s2s', 'Register-s2s')");
+    const call = mocks.prisma.$queryRawUnsafe.mock.calls[2]!;
     expect(call[0] as string).toContain("data.adjust_daily_metrics");
     expect(call[1]).toEqual(["计划A"]);
     expect(call[2]).toBe("2026-11-01");
     expect(call[3]).toBe("2026-11-30");
     mocks.prisma.$queryRawUnsafe.mockClear();
     await POST(req({ ...body, campaigns: [{ externalId: "23666557148" }] }));
-    expect(mocks.prisma.$queryRawUnsafe).toHaveBeenCalledTimes(1);
+    // 无 name 时仍查日报表 + 事件表，仅跳过 adjust
+    expect(mocks.prisma.$queryRawUnsafe).toHaveBeenCalledTimes(2);
+    for (const c of mocks.prisma.$queryRawUnsafe.mock.calls) {
+      expect(c[0] as string).not.toContain("data.adjust_daily_metrics");
+    }
   });
 
   it("SQL：name/externalId 双匹配参数 + 窗口 + 聚合表名", async () => {

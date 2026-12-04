@@ -9,7 +9,10 @@ import { GOOGLE_ADS_METRICS } from "@/lib/server/integrations/google-ads-sync";
  * 与 /api/v1/daily-metrics-google 同一张表 data.google_ads_daily_metrics，但**不聚合**：
  * 按源表主键（stat_date × customer_id × campaign_id）逐行返回从 from 起的每日明细，
  * 附带全部维度列（账户/币种/时区/计划状态/渠道/出价策略/起止时间）。
- * - 指标列名与 37 个指标口径同 GOOGLE_ADS_METRICS（原值直出，率值即当日当账户当计划的原值）；
+ * 再查 data.google_ads_daily_event_metrics 按同主键拼接事件转化：
+ * key 为 action_name(action_aliasname)（转化动作名+类别中文别称；别称空时仅 action_name），
+ * 值为当日当账户当计划的 all_conversions 原值（匹配广告互动的回传全量）。
+ * - 指标列名与 35 个指标口径同 GOOGLE_ADS_METRICS（原值直出，率值即当日当账户当计划的原值）；
  * - campaignNetwork：计划名命中入参 name 时回 name，否则回 campaign_id（decision 按名/外部键匹配）；
  * - to 可省略，默认今天（UTC）；窗口上限 366 天、行数上限 20000。
  */
@@ -103,6 +106,29 @@ export async function POST(request: Request) {
       for (const m of GOOGLE_ADS_METRICS) row[m.column] = r[m.column] ?? null;
       return row;
     });
+    // 事件转化拼接：key = action_name(action_aliasname)，值 = all_conversions 原值（主键含 action，逐行无需聚合）
+    const events = await prisma.$queryRawUnsafe<Array<{ statDate: string; customerId: string; campaignId: string; actionName: string; actionAliasname: string; allConversions: number | null }>>(
+      `SELECT to_char(stat_date, 'YYYY-MM-DD') AS "statDate",
+              customer_id AS "customerId",
+              campaign_id AS "campaignId",
+              action_name AS "actionName",
+              action_aliasname AS "actionAliasname",
+              all_conversions::float8 AS "allConversions"
+       FROM data.google_ads_daily_event_metrics
+       WHERE stat_date BETWEEN $2::date AND $3::date
+         AND (campaign_name = ANY($1::text[]) OR campaign_id = ANY($4::text[]))`,
+      names,
+      input.from,
+      input.to,
+      ids,
+    );
+    const rowByKey = new Map(rows.map((r) => [`${r.statDate}|${r.customerId}|${r.campaignId}`, r]));
+    for (const e of events) {
+      if (!e.actionName) continue;
+      const key = e.actionAliasname ? `${e.actionName}(${e.actionAliasname})` : e.actionName;
+      const row = rowByKey.get(`${e.statDate}|${e.customerId}|${e.campaignId}`);
+      if (row) row[key] = e.allConversions ?? null;
+    }
     return ok({ rows, window: { from: input.from, to: input.to } });
   } catch (error) {
     return handleApiError(error);

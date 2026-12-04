@@ -15,7 +15,7 @@ import {
   buildEventQuery,
   buildSyncDates,
   dateInTimeZone,
-  mergeEventCounts,
+  eventRowToValues,
   rowToValues,
   runGoogleAdsSync,
   selectSyncAccounts,
@@ -62,54 +62,54 @@ describe("buildDailyQuery（单日 GAQL）", () => {
     expect(() => buildDailyQuery("20261130")).toThrow();
   });
 
-  it("日报 SELECT 不含事件合成列（事件次数走独立分段查询）", () => {
-    expect(GOOGLE_ADS_SYNC_FIELDS.some((f) => f.startsWith("eventMetrics."))).toBe(false);
-    expect(buildDailyQuery("2026-11-30")).not.toContain("eventMetrics");
+  it("日报 SELECT 不含事件字段（事件走独立分段查询落事件表）", () => {
+    expect(GOOGLE_ADS_SYNC_FIELDS.some((f) => f.includes("conversion_action"))).toBe(false);
+    expect(buildDailyQuery("2026-11-30")).not.toContain("conversion_action");
   });
 });
 
-// ─── buildEventQuery / mergeEventCounts：S2S 事件次数（all_conversions 口径） ──
+// ─── buildEventQuery / eventRowToValues：全部转化动作落独立事件表 ─────────────
 
-describe("事件转化次数（Firstdeposit-s2s / Register-s2s）", () => {
-  it("buildEventQuery：单日 + 两个转化动作资源名分段，取 all_conversions", () => {
-    const query = buildEventQuery("2026-11-30", "9418580384");
+describe("事件转化（data.google_ads_daily_event_metrics）", () => {
+  it("buildEventQuery：单日分段取全部动作（无 IN 过滤），conversions / all_conversions 双口径", () => {
+    const query = buildEventQuery("2026-11-30");
     expect(query).toContain("FROM campaign WHERE segments.date = '2026-11-30'");
-    expect(query).toContain("segments.conversion_action IN ('customers/9418580384/conversionActions/7350359503', 'customers/9418580384/conversionActions/7336832633')");
-    expect(query).toContain("metrics.all_conversions");
-    expect(query).not.toContain("metrics.conversions,");
-    expect(() => buildEventQuery("2026-11-30' OR '1'='1", "9418580384")).toThrow();
-    expect(() => buildEventQuery("2026-11-30", "94185'80384")).toThrow();
+    expect(query).not.toContain(" IN (");
+    for (const f of ["segments.conversion_action,", "segments.conversion_action_name", "segments.conversion_action_category", "metrics.conversions", "metrics.all_conversions"]) {
+      expect(query).toContain(f);
+    }
+    expect(() => buildEventQuery("2026-11-30' OR '1'='1")).toThrow();
   });
 
-  it("mergeEventCounts：按 Campaign 聚合并注入 eventMetrics，无事件 Campaign 补空对象", () => {
-    const daily = [
-      { campaign: { id: "111" }, segments: { date: "2026-11-30" } },
-      { campaign: { id: "222" }, segments: { date: "2026-11-30" } },
-    ];
-    const events = [
-      { campaign: { id: "111" }, segments: { conversionAction: "customers/9418580384/conversionActions/7350359503" }, metrics: { allConversions: 3.5 } },
-      { campaign: { id: "111" }, segments: { conversionAction: "customers/9418580384/conversionActions/7336832633" }, metrics: { allConversions: 52.25 } },
-      { campaign: { id: "111" }, segments: { conversionAction: "customers/9418580384/conversionActions/7336832633" }, metrics: { allConversions: 1 } },
-    ];
-    const merged = mergeEventCounts(daily, events, "2026-11-30", "9418580384");
-    expect(merged).toHaveLength(2);
-    expect(merged[0]!.eventMetrics).toEqual({ firstdepositS2s: 3.5, registerS2s: 53.25 });
-    expect(merged[1]!.eventMetrics).toEqual({});
-    // 落库值：末两列为事件次数，缺失补 0
-    const values = rowToValues(merged[0]!);
-    expect(values.slice(-2)).toEqual([3.5, 53.25]);
-    expect(rowToValues(merged[1]!).slice(-2)).toEqual([0, 0]);
+  it("eventRowToValues：资源名末段解析 action，类别翻译 aliasname，双口径原样", () => {
+    const row = {
+      segments: { date: "2026-11-30", conversionAction: "customers/9418580384/conversionActions/7350359503", conversionActionName: "Firstdeposit-s2s", conversionActionCategory: "PURCHASE" },
+      customer: { id: "9418580384" },
+      campaign: { id: "111", name: "XC_iOS" },
+      metrics: { conversions: 3.25, allConversions: 3.5 },
+    };
+    expect(eventRowToValues(row)).toEqual(["2026-11-30", "9418580384", "111", "7350359503", "XC_iOS", "Firstdeposit-s2s", "购买", 3.25, 3.5]);
   });
 
-  it("有事件但无日报行的 Campaign 补最小主键行（防丢次数）；未知动作忽略", () => {
-    const events = [
-      { campaign: { id: "333" }, segments: { conversionAction: "customers/9418580384/conversionActions/7350359503" }, metrics: { allConversions: 2 } },
-      { campaign: { id: "444" }, segments: { conversionAction: "customers/9418580384/conversionActions/9999999999" }, metrics: { allConversions: 9 } },
-    ];
-    const merged = mergeEventCounts([], events, "2026-11-30", "9418580384");
-    expect(merged).toHaveLength(1);
-    expect(merged[0]).toMatchObject({ segments: { date: "2026-11-30" }, customer: { id: "9418580384" }, campaign: { id: "333" } });
-    expect(rowToValues(merged[0]!).slice(-2)).toEqual([2, 0]);
+  it("未知类别 aliasname 回「未知」；缺失指标补 0、缺失属性补空串", () => {
+    const row = {
+      segments: { date: "2026-11-30", conversionAction: "customers/9418580384/conversionActions/9999999999", conversionActionCategory: "SOMETHING_NEW" },
+      customer: { id: "9418580384" },
+      campaign: { id: "222" },
+    };
+    expect(eventRowToValues(row)).toEqual(["2026-11-30", "9418580384", "222", "9999999999", "", "", "未知", 0, 0]);
+  });
+
+  it("主键维缺失（无日期/账户/计划/动作资源名）返回 null 剔除", () => {
+    const base = {
+      segments: { date: "2026-11-30", conversionAction: "customers/9418580384/conversionActions/7350359503" },
+      customer: { id: "9418580384" },
+      campaign: { id: "111" },
+    };
+    expect(eventRowToValues({ ...base, segments: { ...base.segments, date: undefined } })).toBeNull();
+    expect(eventRowToValues({ ...base, customer: {} })).toBeNull();
+    expect(eventRowToValues({ ...base, campaign: {} })).toBeNull();
+    expect(eventRowToValues({ ...base, segments: { date: "2026-11-30", conversionAction: "" } })).toBeNull();
   });
 });
 

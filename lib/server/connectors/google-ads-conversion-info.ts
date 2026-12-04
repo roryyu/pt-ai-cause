@@ -5,7 +5,8 @@ export type ConversionInfoRow = {
   metrics?: { conversions?: number | string };
 };
 
-const CATEGORY_LABELS: Record<string, string> = {
+/** Google Ads 转化动作类别 → 中文别称（同步事件表 action_aliasname 与 conversionInfo 共用） */
+export const CATEGORY_LABELS: Record<string, string> = {
   PURCHASE: "购买", SIGNUP: "注册", DOWNLOAD: "下载", ADD_TO_CART: "加入购物车",
   BEGIN_CHECKOUT: "开始结账", SUBSCRIBE_PAID: "付费订阅", PAGE_VIEW: "页面浏览",
   CONTACT: "联系", SUBMIT_LEAD_FORM: "提交线索表单", QUALIFIED_LEAD: "合格线索",

@@ -18,13 +18,14 @@
  * 2. 账户发现：配置经理账户（loginCustomerId）时动态枚举其下全部启用投放客户账号逐个同步；
  *    仅配置 customerId 时同步该单账户。「昨日」按各账户自己的时区计算，避免跨日错位
  * 3. 建表（幂等）：data.google_ads_daily_metrics，PK(stat_date, customer_id, campaign_id)；
- *    线上由 Prisma 迁移 20261201105000_google_ads_daily_metrics 建表（db:deploy），
- *    本模块 ensureTable 为同构 DDL 兜底（开发/CLI 直跑无需先迁移）
+ *    data.google_ads_daily_event_metrics，PK(stat_date, customer_id, campaign_id, action)；
+ *    线上由 Prisma 迁移 20261201105000_google_ads_daily_metrics / 20261204100000_google_ads_daily_event_metrics
+ *    建表（db:deploy），本模块 ensureTable 为同构 DDL 兜底（开发/CLI 直跑无需先迁移）
  * 4. 按天分块 GAQL `FROM campaign WHERE segments.date = 'YYYY-MM-DD'`（v26 固定页 10000 行，
  *    nextPageToken 翻页；429/5xx/网络异常指数退避重试）→ 幂等 upsert；
- *    另按 segments.conversion_action 分段拉 Firstdeposit-s2s / Register-s2s 两个 S2S 事件的
- *    all_conversions 次数（2026-12-02 活体探针验证），按 Campaign 并入当日行落
- *    firstdeposit_s2s / register_s2s 两列
+ *    每日先落日报表，再按 segments.conversion_action 分段拉**全部转化动作**的
+ *    conversions / all_conversions（事件会持续新增，不枚举固定动作），落事件表
+ *    data.google_ads_daily_event_metrics（action/action_name/action_aliasname 快照）
  * 5. 挂载语义模型「Google Ads 投放日指标」（cause.semantic_models）
  * 6. 补录 Google Ads 口径指标定义（cause.metrics，ON CONFLICT 幂等）
  *
@@ -37,10 +38,12 @@ import { prisma } from "@/lib/db";
 import { computeBackoffMs } from "@/lib/server/connectors/api-cache";
 import { parseRetryAfterMs } from "@/lib/server/connectors/api";
 import { GoogleAdsCustomerIdSchema, googleAdsError } from "@/lib/server/connectors/google-ads";
+import { CATEGORY_LABELS } from "@/lib/server/connectors/google-ads-conversion-info";
 
 const API_ROOT = "https://googleads.googleapis.com/v26";
 const MODEL_ID = "semantic_model_google_ads_daily";
 const TABLE = "data.google_ads_daily_metrics";
+const EVENT_TABLE = "data.google_ads_daily_event_metrics";
 /** 单页查询超时（日报查询实测数秒，留足余量） */
 const REQUEST_TIMEOUT_MS = 60_000;
 const MAX_RETRIES = 3;
@@ -105,24 +108,21 @@ const COLUMN_SOURCES: ReadonlyArray<{ col: string; field: string; kind: "dim" | 
   { col: "content_impression_share", field: "metrics.content_impression_share", kind: "num" },
   { col: "content_budget_lost_impression_share", field: "metrics.content_budget_lost_impression_share", kind: "num" },
   { col: "content_rank_lost_impression_share", field: "metrics.content_rank_lost_impression_share", kind: "num" },
-  // 事件转化次数（合成列：由 mergeEventCounts 注入 eventMetrics，不在日报 GAQL SELECT 里）
-  { col: "firstdeposit_s2s", field: "eventMetrics.firstdepositS2s", kind: "num" },
-  { col: "register_s2s", field: "eventMetrics.registerS2s", kind: "num" },
 ];
-/**
- * 事件转化动作（S2S 回传，账户 9418580384 转化跟踪账户即自身）。
- * 次数口径取 all_conversions（匹配到广告互动的回传事件全量，用户 2026-12-02 确认；
- * conversions 仅出价资格子集，注册两者差约 40 倍）。
- */
-export const EVENT_ACTIONS = [
-  { id: "7350359503", key: "firstdepositS2s", name: "Firstdeposit-s2s" },
-  { id: "7336832633", key: "registerS2s", name: "Register-s2s" },
-] as const;
 /** 主键维度列数（前 3 列为 ON CONFLICT 目标） */
 const DIM_COUNT = 3;
 const INSERT_COLS = COLUMN_SOURCES.map((c) => c.col);
-/** GAQL 字段集（同源双列去重；排除事件合成列；导出供测试核对） */
-export const GOOGLE_ADS_SYNC_FIELDS = [...new Set(COLUMN_SOURCES.filter((c) => !c.field.startsWith("eventMetrics.")).map((c) => c.field))];
+/** GAQL 字段集（同源双列去重；导出供测试核对） */
+export const GOOGLE_ADS_SYNC_FIELDS = [...new Set(COLUMN_SOURCES.map((c) => c.field))];
+
+/**
+ * 事件表列（顺序 = INSERT 列顺序：4 主键维在前）。
+ * action 为转化动作 ID（从 segments.conversion_action 资源名末段解析），
+ * action_name / action_aliasname 为动作名与类别中文别称快照（类别映射见 CATEGORY_LABELS）。
+ */
+const EVENT_INSERT_COLS = ["stat_date", "customer_id", "campaign_id", "action", "campaign_name", "action_name", "action_aliasname", "conversions", "all_conversions"] as const;
+/** 事件表主键维度列数（前 4 列为 ON CONFLICT 目标） */
+const EVENT_DIM_COUNT = 4;
 
 /** 语义模型指标定义（唯一来源：语义层挂载与 daily-metrics-google 直查接口共用，改口径只改这里） */
 export interface GoogleAdsMetricDef { id: string; name: string; column: string; agg: "sum" | "avg"; unit: string; description: string }
@@ -134,8 +134,6 @@ export const GOOGLE_ADS_METRICS: GoogleAdsMetricDef[] = [
   { id: "conversions_value", name: "转化价值", column: "conversions_value", agg: "sum", unit: "账户币种", description: "计入「转化」列的转化价值" },
   { id: "all_conversions", name: "全部转化数", column: "all_conversions", agg: "sum", unit: "次", description: "全部转化（含未计入「转化」列的动作）" },
   { id: "all_conversions_value", name: "全部转化价值", column: "all_conversions_value", agg: "sum", unit: "账户币种", description: "全部转化价值" },
-  { id: "firstdeposit_s2s", name: "首充次数（购买 / Firstdeposit-s2s）", column: "firstdeposit_s2s", agg: "sum", unit: "次", description: "业务别称「购买」（Google 类别 PURCHASE）。转化动作 Firstdeposit-s2s(7350359503) 的 all_conversions：匹配到广告互动的回传事件全量（可含小数归因信用）" },
-  { id: "register_s2s", name: "注册次数（Register-s2s）", column: "register_s2s", agg: "sum", unit: "次", description: "转化动作 Register-s2s(7336832633) 的 all_conversions：匹配到广告互动的回传事件全量（可含小数归因信用）" },
   { id: "cross_device_conversions", name: "跨设备转化", column: "cross_device_conversions", agg: "sum", unit: "次", description: "跨设备归因转化数" },
   { id: "view_through_conversions", name: "浏览转化", column: "view_through_conversions", agg: "sum", unit: "次", description: "浏览归因转化数" },
   { id: "interactions", name: "互动数", column: "interactions", agg: "sum", unit: "次", description: "主要用户互动数（点击/视频互动等）" },
@@ -190,8 +188,10 @@ export interface GoogleAdsSyncAccountResult {
   customerName: string;
   currencyCode: string;
   timeZone: string;
-  /** 本账户本次 upsert 行数 */
+  /** 本账户本次 upsert 行数（日报表） */
   upserted: number;
+  /** 本账户本次事件表 upsert 行数 */
+  eventUpserted: number;
   /** 本账户重试后仍失败的日期 */
   failedDays: string[];
 }
@@ -202,8 +202,10 @@ export interface GoogleAdsSyncResult {
   datePeriod: string;
   /** 各客户账户同步明细（经理模式下为其下全部启用投放账户） */
   accounts: GoogleAdsSyncAccountResult[];
-  /** 本次 upsert 行数（各分块累加） */
+  /** 本次 upsert 行数（各分块累加，日报表） */
   upserted: number;
+  /** 本次事件表 upsert 行数（各分块累加） */
+  eventUpserted: number;
   /** 分块（账户×天）总数 */
   chunks: number;
   /** 重试后仍失败、已跳过的分块（customerId:date，可单独重跑） */
@@ -262,12 +264,10 @@ export function buildDailyQuery(date: string): string {
   return `SELECT ${GOOGLE_ADS_SYNC_FIELDS.join(", ")} FROM campaign WHERE segments.date = '${date}'`;
 }
 
-/** 单日事件转化 GAQL：按转化动作分段取 all_conversions（资源名按账户自身转化跟踪账户拼接） */
-export function buildEventQuery(date: string, customerId: string): string {
+/** 单日事件转化 GAQL：按转化动作分段取全部动作的 conversions / all_conversions（事件持续新增，不枚举固定动作） */
+export function buildEventQuery(date: string): string {
   if (!ABS_DATE_RE.test(date)) throw new Error(`非法日期（需 YYYY-MM-DD）：${date}`);
-  if (!/^\d{10}$/.test(customerId)) throw new Error(`非法账户 ID（需 10 位数字）：${customerId}`);
-  const resources = EVENT_ACTIONS.map((a) => `'customers/${customerId}/conversionActions/${a.id}'`).join(", ");
-  return `SELECT segments.date, campaign.id, segments.conversion_action, metrics.all_conversions FROM campaign WHERE segments.date = '${date}' AND segments.conversion_action IN (${resources})`;
+  return `SELECT segments.date, customer.id, campaign.id, campaign.name, segments.conversion_action, segments.conversion_action_name, segments.conversion_action_category, metrics.conversions, metrics.all_conversions FROM campaign WHERE segments.date = '${date}'`;
 }
 
 /** GAQL 字段路径 → 响应对象取值（snake_case 段转 camelCase，如 metrics.cost_micros → metrics.costMicros） */
@@ -282,27 +282,30 @@ function fieldValue(row: Record<string, unknown>, field: string): unknown {
 }
 
 /**
- * 事件分段行按 Campaign 聚合后注入日报行（eventMetrics 合成字段，供 rowToValues 落两列）。
- * 有事件但无日报行的 Campaign 补最小主键行（转化归因到互动日，正常必有日报行，此为兜底防丢次数）。
+ * 事件分段行 → 事件表落库值数组（顺序 = EVENT_INSERT_COLS）。
+ * action 从资源名末段解析；主键维（日期/账户/计划/动作）缺失的行返回 null 剔除。
+ * aliasname 仅翻译 Google 类别枚举（CATEGORY_LABELS），不按动作 ID 或名称推断业务含义。
  */
-export function mergeEventCounts(dailyRows: Array<Record<string, unknown>>, eventRows: Array<Record<string, unknown>>, date: string, customerId: string): Array<Record<string, unknown>> {
-  const byCampaign = new Map<string, Record<string, number>>();
-  for (const r of eventRows) {
-    const campaignId = String(fieldValue(r, "campaign.id") ?? "");
-    const resource = String(fieldValue(r, "segments.conversion_action") ?? "");
-    const action = EVENT_ACTIONS.find((a) => resource.endsWith(`/conversionActions/${a.id}`));
-    if (!campaignId || !action) continue;
-    const n = Number(fieldValue(r, "metrics.all_conversions") ?? 0);
-    const bucket = byCampaign.get(campaignId) ?? {};
-    bucket[action.key] = (bucket[action.key] ?? 0) + (Number.isFinite(n) ? n : 0);
-    byCampaign.set(campaignId, bucket);
-  }
-  const rows: Array<Record<string, unknown>> = dailyRows.map((r) => ({ ...r, eventMetrics: byCampaign.get(String(fieldValue(r, "campaign.id") ?? "")) ?? {} }));
-  const seen = new Set(dailyRows.map((r) => String(fieldValue(r, "campaign.id") ?? "")));
-  for (const [campaignId, bucket] of byCampaign) {
-    if (!seen.has(campaignId)) rows.push({ segments: { date }, customer: { id: customerId }, campaign: { id: campaignId }, eventMetrics: bucket });
-  }
-  return rows;
+export function eventRowToValues(row: Record<string, unknown>): unknown[] | null {
+  const date = String(fieldValue(row, "segments.date") ?? "");
+  const customerId = String(fieldValue(row, "customer.id") ?? "");
+  const campaignId = String(fieldValue(row, "campaign.id") ?? "");
+  const resource = String(fieldValue(row, "segments.conversion_action") ?? "");
+  const action = resource.match(/\/conversionActions\/(\d+)$/)?.[1] ?? "";
+  if (!date || !customerId || !campaignId || !action) return null;
+  const num = (field: string) => {
+    const n = Number(fieldValue(row, field) ?? 0);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const category = String(fieldValue(row, "segments.conversion_action_category") ?? "");
+  return [
+    date, customerId, campaignId, action,
+    String(fieldValue(row, "campaign.name") ?? ""),
+    String(fieldValue(row, "segments.conversion_action_name") ?? ""),
+    CATEGORY_LABELS[category] ?? "未知",
+    num("metrics.conversions"),
+    num("metrics.all_conversions"),
+  ];
 }
 
 /** GAQL 响应行 → 按 COLUMN_SOURCES 顺序的落库值数组（缺失指标记 0，属性缺失记空串） */
@@ -464,38 +467,57 @@ async function ensureTable(): Promise<void> {
       content_impression_share             NUMERIC(12,8) NOT NULL DEFAULT 0,
       content_budget_lost_impression_share NUMERIC(12,8) NOT NULL DEFAULT 0,
       content_rank_lost_impression_share   NUMERIC(12,8) NOT NULL DEFAULT 0,
-      firstdeposit_s2s                     NUMERIC(18,4) NOT NULL DEFAULT 0,
-      register_s2s                         NUMERIC(18,4) NOT NULL DEFAULT 0,
       synced_at                            TIMESTAMPTZ NOT NULL DEFAULT now(),
       PRIMARY KEY (stat_date, customer_id, campaign_id)
     )
   `);
-  // 存量表补事件列（与迁移 20261202110000_google_ads_event_conversions 同构）
-  await prisma.$executeRawUnsafe(`ALTER TABLE ${TABLE} ADD COLUMN IF NOT EXISTS firstdeposit_s2s NUMERIC(18,4) NOT NULL DEFAULT 0`);
-  await prisma.$executeRawUnsafe(`ALTER TABLE ${TABLE} ADD COLUMN IF NOT EXISTS register_s2s NUMERIC(18,4) NOT NULL DEFAULT 0`);
+  // 事件列已迁至独立事件表（与迁移 20261204100000_google_ads_daily_event_metrics 同构），存量表删除
+  await prisma.$executeRawUnsafe(`ALTER TABLE ${TABLE} DROP COLUMN IF EXISTS firstdeposit_s2s`);
+  await prisma.$executeRawUnsafe(`ALTER TABLE ${TABLE} DROP COLUMN IF EXISTS register_s2s`);
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadm_campaign ON ${TABLE}(campaign_id)`);
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadm_customer ON ${TABLE}(customer_id)`);
 }
 
-/** 批量幂等 upsert（ON CONFLICT 3 维 DO UPDATE 全指标/属性）；返回受影响行数 */
-async function upsertRows(rows: SearchRow[]): Promise<number> {
-  const colCount = COLUMN_SOURCES.length;
-  const insertCols = [...INSERT_COLS, "synced_at"].join(", ");
-  const conflictCols = INSERT_COLS.slice(0, DIM_COUNT).join(", ");
+/** 幂等建事件表（与 prisma/migrations/20261204100000_google_ads_daily_event_metrics 同构，改列须两边同步） */
+async function ensureEventTable(): Promise<void> {
+  await prisma.$executeRawUnsafe(`
+    CREATE TABLE IF NOT EXISTS ${EVENT_TABLE} (
+      stat_date        DATE NOT NULL,
+      customer_id      TEXT NOT NULL,
+      campaign_id      TEXT NOT NULL,
+      action           TEXT NOT NULL,
+      campaign_name    TEXT NOT NULL DEFAULT '',
+      action_name      TEXT NOT NULL DEFAULT '',
+      action_aliasname TEXT NOT NULL DEFAULT '',
+      conversions      NUMERIC(18,4) NOT NULL DEFAULT 0,
+      all_conversions  NUMERIC(18,4) NOT NULL DEFAULT 0,
+      synced_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (stat_date, customer_id, campaign_id, action)
+    )
+  `);
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadem_campaign ON ${EVENT_TABLE}(campaign_id)`);
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadem_customer ON ${EVENT_TABLE}(customer_id)`);
+}
+
+/** 批量幂等 upsert（ON CONFLICT 主键维 DO UPDATE 全指标/属性）；返回受影响行数 */
+async function upsertBatch(table: string, cols: readonly string[], dimCount: number, valueRows: unknown[][]): Promise<number> {
+  const colCount = cols.length;
+  const insertCols = [...cols, "synced_at"].join(", ");
+  const conflictCols = cols.slice(0, dimCount).join(", ");
   const updateSet = [
-    ...INSERT_COLS.slice(DIM_COUNT).map((c) => `${c} = EXCLUDED.${c}`),
+    ...cols.slice(dimCount).map((c) => `${c} = EXCLUDED.${c}`),
     "synced_at = now()",
   ].join(", ");
   let upserted = 0;
-  for (let i = 0; i < rows.length; i += BATCH) {
-    const chunk = rows.slice(i, i + BATCH);
+  for (let i = 0; i < valueRows.length; i += BATCH) {
+    const chunk = valueRows.slice(i, i + BATCH);
     const values: unknown[] = [];
     const placeholders = chunk
       .map((_, ri) => `(${Array.from({ length: colCount }, (_, ci) => `$${ri * colCount + ci + 1}`).join(",")}, now())`)
       .join(",");
-    for (const r of chunk) values.push(...rowToValues(r));
+    for (const r of chunk) values.push(...r);
     upserted += await prisma.$executeRawUnsafe(
-      `INSERT INTO ${TABLE} (${insertCols})
+      `INSERT INTO ${table} (${insertCols})
        VALUES ${placeholders}
        ON CONFLICT (${conflictCols}) DO UPDATE SET ${updateSet}`,
       ...values,
@@ -549,9 +571,12 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   // ─── 3. 建表（幂等） ──────────────────────────────────────────────────────
   log(`→ 确保 ${TABLE} 表存在（日×账户×Campaign 3 维主键 + ${COLUMN_SOURCES.length - DIM_COUNT} 属性/指标列）...`);
   await ensureTable();
+  log(`→ 确保 ${EVENT_TABLE} 表存在（日×账户×Campaign×转化动作 4 维主键）...`);
+  await ensureEventTable();
 
-  // ─── 4. 账户×天分块拉取 + upsert（单账户单日失败不阻断整批） ───────────────
+  // ─── 4. 账户×天分块拉取 + upsert（先日报表后事件表；单账户单日失败不阻断整批） ───
   let upserted = 0;
+  let eventUpserted = 0;
   let chunks = 0;
   const failedDays: string[] = [];
   const accountResults: GoogleAdsSyncAccountResult[] = [];
@@ -559,24 +584,29 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     const dates = buildSyncDates(options, account.timeZone);
     chunks += dates.length;
     let accountUpserted = 0;
+    let accountEventUpserted = 0;
     const accountFailed: string[] = [];
     log(`→ 账户 ${account.id}「${account.name}」回补 ${dates.length} 天（${dates[0]} … ${dates[dates.length - 1]}）...`);
     for (const date of dates) {
       try {
+        // 先同步日报表 data.google_ads_daily_metrics
         const rows = await searchAll(auth, account.id, loginCustomerId, buildDailyQuery(date));
-        // 事件转化次数（Firstdeposit-s2s / Register-s2s 的 all_conversions），按 Campaign 并入日报行
-        const eventRows = await searchAll(auth, account.id, loginCustomerId, buildEventQuery(date, account.id));
-        const merged = mergeEventCounts(rows, eventRows, date, account.id);
         // 主键关键列缺失的行剔除（正常响应必含 segments.date / campaign.id）
-        const valid = merged.filter((r) => fieldValue(r, "segments.date") && fieldValue(r, "campaign.id"));
-        if (valid.length === 0) {
+        const valid = rows.filter((r) => fieldValue(r, "segments.date") && fieldValue(r, "campaign.id"));
+        const n = valid.length ? await upsertBatch(TABLE, INSERT_COLS, DIM_COUNT, valid.map(rowToValues)) : 0;
+        upserted += n;
+        accountUpserted += n;
+        // 再同步事件表 data.google_ads_daily_event_metrics（全部转化动作，主键缺失行剔除）
+        const eventRows = await searchAll(auth, account.id, loginCustomerId, buildEventQuery(date));
+        const eventValues = eventRows.map(eventRowToValues).filter((v): v is unknown[] => v !== null);
+        const en = eventValues.length ? await upsertBatch(EVENT_TABLE, EVENT_INSERT_COLS, EVENT_DIM_COUNT, eventValues) : 0;
+        eventUpserted += en;
+        accountEventUpserted += en;
+        if (valid.length === 0 && eventValues.length === 0) {
           log(`   ${account.id}/${date}：无数据行（Google 省略无指标日），跳过`);
           continue;
         }
-        const n = await upsertRows(valid);
-        upserted += n;
-        accountUpserted += n;
-        log(`   ${account.id}/${date}：拉取 ${valid.length} 行，upsert ${n} 行`);
+        log(`   ${account.id}/${date}：日报 ${valid.length} 行 upsert ${n}；事件 ${eventValues.length} 行 upsert ${en}`);
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         failedDays.push(`${account.id}:${date}`);
@@ -585,7 +615,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
         log(`   ⚠️ ${account.id}/${date} 失败：${msg}`);
       }
     }
-    accountResults.push({ customerId: account.id, customerName: account.name, currencyCode: account.currencyCode, timeZone: account.timeZone, upserted: accountUpserted, failedDays: accountFailed });
+    accountResults.push({ customerId: account.id, customerName: account.name, currencyCode: account.currencyCode, timeZone: account.timeZone, upserted: accountUpserted, eventUpserted: accountEventUpserted, failedDays: accountFailed });
   }
 
   // ─── 5. 语义模型挂载（先删后插，幂等） ─────────────────────────────────────
@@ -631,8 +661,6 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     ["metric_gads_cost", "Google Ads 广告花费", "账户币种花费（币种见 currency_code 列）", "SUM(cost)", "账户币种"],
     ["metric_gads_conversions", "Google Ads 转化数", "计入「转化」列的转化数（回传有延迟）", "SUM(conversions)", "次"],
     ["metric_gads_all_conversions", "Google Ads 全部转化数", "全部转化（含未计入「转化」列的动作）", "SUM(all_conversions)", "次"],
-    ["metric_gads_firstdeposit_s2s", "Google Ads 首充次数（Firstdeposit-s2s）", "转化动作 Firstdeposit-s2s(7350359503) 的 all_conversions 事件次数", "SUM(firstdeposit_s2s)", "次"],
-    ["metric_gads_register_s2s", "Google Ads 注册次数（Register-s2s）", "转化动作 Register-s2s(7336832633) 的 all_conversions 事件次数", "SUM(register_s2s)", "次"],
     ["metric_gads_conversions_value", "Google Ads 转化价值", "计入「转化」列的转化价值", "SUM(conversions_value)", "账户币种"],
     ["metric_gads_video_views", "Google Ads 视频观看数", "TrueView 视频观看数", "SUM(video_trueview_views)", "次"],
     ["metric_gads_invalid_clicks", "Google Ads 无效点击", "Google 判定的无效点击数", "SUM(invalid_clicks)", "次"],
@@ -646,9 +674,6 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     ["metric_gads_cpa", "Google Ads CPA（单次转化成本）", "花费 / 转化", "cost / conversions", "账户币种"],
     ["metric_gads_roas", "Google Ads ROAS", "转化价值 / 花费", "conversions_value / cost", "倍"],
     ["metric_gads_invalid_click_rate", "Google Ads 无效点击率", "无效点击 / 点击", "invalid_clicks / clicks", "%"],
-    ["metric_gads_cost_per_register", "Google Ads 单次注册成本", "花费 / 注册次数（Register-s2s 事件）", "cost / register_s2s", "账户币种"],
-    ["metric_gads_cost_per_firstdeposit", "Google Ads 单次首充成本", "花费 / 首充次数（Firstdeposit-s2s 事件）", "cost / firstdeposit_s2s", "账户币种"],
-    ["metric_gads_register_to_firstdeposit", "Google Ads 注册首充率", "首充次数 / 注册次数（均为 S2S 事件）", "firstdeposit_s2s / register_s2s", "%"],
   ];
   for (const [id, name, desc, formula, unit] of metrics) {
     await prisma.$executeRawUnsafe(
@@ -658,8 +683,11 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
       id, name, desc, formula, unit,
     );
   }
-  // 旧 id 与 metric_gads_cpa 同公式（cost/conversions），已并入 CPA 条目，删除冗余
-  await prisma.$executeRawUnsafe(`DELETE FROM cause.metrics WHERE id = 'metric_gads_cost_per_conversion'`);
+  // 旧 id 与 metric_gads_cpa 同公式（cost/conversions），已并入 CPA 条目，删除冗余；
+  // S2S 事件列口径已迁至事件表 data.google_ads_daily_event_metrics，相关目录条目一并清理
+  await prisma.$executeRawUnsafe(
+    `DELETE FROM cause.metrics WHERE id IN ('metric_gads_cost_per_conversion', 'metric_gads_firstdeposit_s2s', 'metric_gads_register_s2s', 'metric_gads_cost_per_register', 'metric_gads_cost_per_firstdeposit', 'metric_gads_register_to_firstdeposit')`,
+  );
 
   // ─── 7. 验证 ──────────────────────────────────────────────────────────────
   log("→ 验证同步结果 ...");
@@ -681,15 +709,15 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   log(
     `✅ 同步完成：库内 ${totalsOut?.days ?? 0} 天 / ${totalsOut?.rows ?? 0} 行 / ${totalsOut?.campaigns ?? 0} 个 Campaign` +
     ` / 总点击 ${totalsOut?.clicks.toLocaleString() ?? 0} / 总花费 ${(totalsOut?.cost ?? 0).toFixed(2)}（账户币种）` +
-    ` / 总转化 ${totalsOut?.conversions.toFixed(1) ?? 0}（本次 ${accounts.length} 账户 ${chunks} 分块 upsert ${upserted} 行，失败 ${failedDays.length} 块）`,
+    ` / 总转化 ${totalsOut?.conversions.toFixed(1) ?? 0}（本次 ${accounts.length} 账户 ${chunks} 分块 upsert 日报 ${upserted} 行 / 事件 ${eventUpserted} 行，失败 ${failedDays.length} 块）`,
   );
   for (const warning of warnings) log(`⚠️ ${warning}`);
 
-  const skipped = upserted === 0 && failedDays.length === 0 ? "区间无数据（Google 省略无指标日）" : undefined;
+  const skipped = upserted === 0 && eventUpserted === 0 && failedDays.length === 0 ? "区间无数据（Google 省略无指标日）" : undefined;
   return {
     ok: failedDays.length < chunks,
     datePeriod, accounts: accountResults,
-    upserted, chunks, failedDays,
+    upserted, eventUpserted, chunks, failedDays,
     ...(skipped ? { skipped } : {}),
     warnings, totals: totalsOut,
   };
