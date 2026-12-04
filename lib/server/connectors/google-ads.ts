@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { ApiCallResult, ApiSourceConfig, RestRequestInput } from "./api";
 import { withDeadline, QueryTimeoutError, GOOGLE_INITIALIZATION_TIMEOUT_MS, GOOGLE_OPERATION_TIMEOUT_MS } from "./deadline";
+import { conversionInfoWindow, googleAdsConversionMetrics, type ConversionInfoRow } from "./google-ads-conversion-info";
 
 export const GOOGLE_ADS_ENDPOINT = "https://googleads.googleapis.com";
 const API_ROOT = `${GOOGLE_ADS_ENDPOINT}/v26`;
@@ -14,6 +15,16 @@ export const googleAdsReportScopeSchema = z.object({
 function validReportRange({ startDate, endDate }: { startDate: string; endDate: string }) {
   return endDate >= startDate && Date.parse(endDate) - Date.parse(startDate) < 366 * 86400000;
 }
+
+/** 转化说明默认最近 30 个完整日；显式日期必须成对出现。 */
+export const googleAdsConversionInfoScopeSchema = z.object({
+  campaignId: IdSchema,
+  startDate: DateSchema.optional(),
+  endDate: DateSchema.optional(),
+}).strict().refine((v) => {
+  if (v.startDate === undefined && v.endDate === undefined) return true;
+  return !!v.startDate && !!v.endDate && validReportRange({ startDate: v.startDate, endDate: v.endDate });
+}, "from/to 必须同时提供、起止顺序正确且最多 366 天");
 
 export type GoogleAdsReportScope = z.infer<typeof googleAdsReportScopeSchema>;
 type ReportTotals = { spendMicros: string; impressions: string; clicks: string };
@@ -43,6 +54,7 @@ const ActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("clients"), ...scopeFields, ...pageFields }).strict(),
   z.object({ action: z.literal("campaigns"), ...scopeFields, ...pageFields }).strict(),
   z.object({ action: z.literal("conversionActions"), ...scopeFields, ...pageFields }).strict(),
+  googleAdsConversionInfoScopeSchema.safeExtend({ action: z.literal("conversionInfo"), ...scopeFields }),
   z.object({
     action: z.literal("report"), ...scopeFields,
     campaignId: IdSchema, startDate: DateSchema, endDate: DateSchema,
@@ -200,8 +212,8 @@ export async function executeGoogleAdsRequest(config: ApiSourceConfig, input: Re
         });
         return result.data;
       }
-      async function search(customerId: string, query: string, loginCustomerId?: string) {
-        const data = await call<{ results?: Row[]; nextPageToken?: string }>(`customers/${customerId}/googleAds:search`, query, loginCustomerId);
+      async function search<T = Row>(customerId: string, query: string, loginCustomerId?: string) {
+        const data = await call<{ results?: T[]; nextPageToken?: string }>(`customers/${customerId}/googleAds:search`, query, loginCustomerId);
         if (data.nextPageToken) throw new Error("上游响应超过单次安全查询上限");
         return data.results ?? [];
       }
@@ -225,6 +237,20 @@ export async function executeGoogleAdsRequest(config: ApiSourceConfig, input: Re
         const meta = { customerId: cid, loginCustomerId: login ?? null, name: text(account.descriptiveName), manager: account.manager ?? false, currencyCode: account.currencyCode, timeZone: account.timeZone, conversionCustomerId: trackingCustomer };
         if (action.action === "account") {
           body = { account: meta, rows: [meta] };
+        } else if (action.action === "conversionInfo") {
+          if (account.manager || account.id !== cid || !account.timeZone) throw new Error("转化说明需要实际投放账户及其时区");
+          const window = action.startDate && action.endDate
+            ? { from: action.startDate, to: action.endDate }
+            : conversionInfoWindow(account.timeZone);
+          const campaignRows = await search(cid, `SELECT campaign.id, campaign.name FROM campaign WHERE campaign.id = ${action.campaignId} LIMIT 1`, login);
+          const campaign = campaignRows[0]?.campaign;
+          if (!campaign) return { ...base, status: 404, elapsedMs: Date.now() - start, body: { error: "Google Ads 中未找到该 Campaign", code: "CAMPAIGN_NOT_FOUND" } };
+          if (campaign.id !== action.campaignId) throw new Error("Google Ads 返回了范围外的 Campaign");
+          // 不限定两个 S2S 动作：必须查询所有动作，才能解释 conversions 的真实组成。
+          const rows = await search<ConversionInfoRow>(cid,
+            `SELECT campaign.id, segments.conversion_action, segments.conversion_action_name, segments.conversion_action_category, metrics.conversions FROM campaign WHERE campaign.id = ${action.campaignId} AND segments.date BETWEEN '${window.from}' AND '${window.to}'`, login);
+          if (rows.some((r) => r.campaign?.id !== action.campaignId)) throw new Error("Google Ads 转化动作报表范围无效");
+          body = { rows: googleAdsConversionMetrics(rows) };
         } else if (action.action === "report") {
           if (account.manager) return { ...base, status: 400, elapsedMs: Date.now() - start, body: { error: "经理账户不能查询投放报表，请先用 clients 选择子账户" } };
           let installAction: Row["conversionAction"] | null = null;

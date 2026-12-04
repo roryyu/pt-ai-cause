@@ -1,6 +1,6 @@
 # 接口文档：Google Ads 日指标直查 & Public Campaign 读写
 
-覆盖四个机对机（无鉴权）接口：
+覆盖五个机对机（无鉴权）接口：
 
 | # | 服务 | 方法与路径 | 用途 |
 | --- | --- | --- | --- |
@@ -8,8 +8,9 @@
 | 2 | pt-ai-cause | `POST /api/v1/daily-metrics-google-detail` | Google Ads 投放日指标**明细**直查（从开始日期起逐日逐账户逐计划，不聚合） |
 | 3 | pt-ai-decision | `GET /api/v1/public/campaigns` | 全量全字段 Campaign 导出 + 各自最新快照预算 |
 | 4 | pt-ai-decision | `POST /api/v1/public/campaigns/:id` | 按 id 保存转化率目标 goal / 告警区域 gap |
+| 5 | pt-ai-cause | `POST /api/v1/daily-metrics-google-info` | 按 campaign_id 查询 conversions 对应指标及中文名称 |
 
-> ⚠️ 四个接口均**不做会话鉴权**。decision 的两个 public 接口刻意不按工作区过滤，跨租户暴露/可写 `decision.campaigns`，仅用于受信任的外部集成；如需收敛，请在部署层（网关 / IP 白名单）限制访问。
+> ⚠️ 五个接口均**不做会话鉴权**。decision 的两个 public 接口刻意不按工作区过滤，跨租户暴露/可写 `decision.campaigns`，仅用于受信任的外部集成；如需收敛，请在部署层（网关 / IP 白名单）限制访问。
 
 ## 通用响应信封
 
@@ -388,10 +389,78 @@
 
 ---
 
+## 5. POST /api/v1/daily-metrics-google-info（pt-ai-cause）
+
+源码：`pt-ai-cause/app/api/v1/daily-metrics-google-info/route.ts`。
+
+传入 `campaign_id`，只返回 `conversions` 对应的指标名称及中文名称。复用本地账户映射和 Google Ads API 实时查询，不触发同步、不写库。
+
+### 请求体（application/json）
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `campaign_id` | string / 安全正整数 | 是 | Google Campaign ID，建议用数字字符串，最多 19 位 |
+| `from` | string | 否 | `YYYY-MM-DD`，与 `to` 同时传入 |
+| `to` | string | 否 | `YYYY-MM-DD`，含首尾最多 366 天 |
+
+只传 ID 时，默认按客户账户时区查询最近 30 个完整日（不含今日）：
+
+```json
+{ "campaign_id": "23666557148" }
+```
+
+对账时可以传入与日报相同的日期区间：
+
+```json
+{ "campaign_id": "23666557148", "from": "2026-11-01", "to": "2026-11-30" }
+```
+
+### 成功响应
+
+仅返回对应指标及其中文名称，保留统一 `ok/data` 信封：
+
+```json
+{
+  "ok": true,
+  "data": [
+    { "metric": "Firstdeposit-s2s", "category": "PURCHASE", "metric_zh": "购买" }
+  ]
+}
+```
+
+- `metric`：Google Ads API 的 `segments.conversion_action_name` 原值，例如 `Firstdeposit-s2s`，不是本地数据库列名。
+- `category`：API 的 `segments.conversion_action_category` 类别枚举原值，例如 `PURCHASE`；缺失时为 `UNKNOWN`。
+- `metric_zh`：按 API 的 `segments.conversion_action_category` 翻译的类别中文，例如 `PURCHASE` → “购买”。API 返回的是类别枚举，不是中文描述；不再使用“首充”等本地业务别名，无法识别的类别为“未知”。
+- 仅返回查询期间 `conversions` 非零的动作；多个指标返回多条，无匹配时 `data: []`。
+- 不返回次数、账户、日期、动作 ID 或长篇说明；请求日期规则不变。
+
+### 调用示例
+
+```bash
+curl -X POST 'http://localhost:3100/api/v1/daily-metrics-google-info' \
+  -H 'Content-Type: application/json' \
+  -d '{"campaign_id":"23666557148"}'
+```
+
+此计划为 `XC_Search_Competitor`。此前真实查询确认其在 2026-11-04 至 2026-12-03 的 `conversions` 仅由 `Firstdeposit-s2s` 贡献，上面的精简响应对应这一结果。其他计划或日期可能不同。
+
+### 错误
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 400 | `INVALID_REQUEST` | 非法 ID、非法日期、日期未成对、倒序或超过 366 天 |
+| 404 | `CAMPAIGN_ACCOUNT_NOT_FOUND` | 经理模式下本地没有该计划的账户映射 |
+| 404 | `CAMPAIGN_NOT_FOUND` | Google Ads 确认该客户账户下没有此计划 |
+| 409 | `AMBIGUOUS_CAMPAIGN` | 同一 campaign_id 映射到多个客户账户 |
+| 503 | `GOOGLE_ADS_NOT_CONFIGURED` / `INVALID_CAMPAIGN_ACCOUNT` | 数据源配置缺失或账户记录无效 |
+| 502 / 503 / 504 | `GOOGLE_ADS_QUERY_FAILED` | 上游查询失败／凭证权限或配额问题／查询超时，响应已脱敏 |
+
+---
+
 ## 典型对接流程（decision ← cause）
 
 1. `GET /api/v1/public/campaigns` 拉取全量 Campaign，取 `name` / `externalCampaignId`；
 2. 组装 `campaigns: [{ name } 或 { externalId }]` 调 `POST /api/v1/daily-metrics-google` 查聚合日指标，或调 `POST /api/v1/daily-metrics-google-detail` 查逐账户逐计划每日明细（两者响应行键 `campaignNetwork` 均按名/外部键回匹配；明细接口 `to` 可省略，默认查到今天）；
 3. 需要调整目标/告警阈值时 `POST /api/v1/public/campaigns/:id` 写回 `goal` / `gap`。
 
-*文档基于 2026-12-02 源码核对生成；指标唯一来源为 `pt-ai-cause/lib/server/integrations/google-ads-sync.ts` 的 `GOOGLE_ADS_METRICS`，字段变更以源码为准。*
+*原接口文档基于 2026-12-02 源码核对生成；第 5 节已于 2026-12-04 精简为指标名称及中文名称契约。日指标唯一来源为 `pt-ai-cause/lib/server/integrations/google-ads-sync.ts` 的 `GOOGLE_ADS_METRICS`，字段变更以源码为准。*
