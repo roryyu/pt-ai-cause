@@ -1,13 +1,14 @@
 /**
- * Google Ads 两表数据导出为线上发布 SQL（幂等 upsert 包）
+ * Google Ads 数据表导出为线上发布 SQL（幂等 upsert 包）
  *
- * 前置：本地已跑 scripts/sync-google-ads-data.ts 回补目标区间（两表均为最新数据）。
- * 运行：npx tsx scripts/export-google-ads-sql.ts --from 2026-10-01 --to 2026-12-04 [--out 路径]
+ * 前置：本地已跑 scripts/sync-google-ads-data.ts 回补目标区间（各表均为最新数据）。
+ * 运行：npx tsx scripts/export-google-ads-sql.ts --from 2026-10-01 --to 2026-12-04 [--tables daily,event,keyword,asset] [--out 路径]
+ *   --tables  导出哪些表（逗号分隔，缺省全部四张）：daily=日报表 / event=事件表 / keyword=关键词表 / asset=素材表
  *
  * 产物结构（单文件，psql 直接执行）：
- * 1. DDL：按序内嵌 prisma/migrations 的 google_ads 三个迁移（全部 IF NOT EXISTS / IF EXISTS，
+ * 1. DDL：按序内嵌 prisma/migrations 的全部 google_ads 迁移（全部 IF NOT EXISTS / IF EXISTS，
  *    与线上 db:deploy 幂等共存：先走迁移再执行本文件、或直接执行本文件均安全）
- * 2. 数据：data.google_ads_daily_metrics / data.google_ads_daily_event_metrics 区间内全行，
+ * 2. 数据：所选表区间内全行，
  *    批量 INSERT ... ON CONFLICT (主键) DO UPDATE（重跑覆盖为最新值，synced_at 保留本地同步时间）
  * 3. 单事务包裹（BEGIN/COMMIT），失败整体回滚不留半截数据
  *
@@ -39,21 +40,31 @@ const { prisma } = await import("../lib/db");
 const QUOTED_TYPES = new Set(["text", "date", "timestamp with time zone", "character varying"]);
 const sqlQuote = (v: string) => `'${v.replaceAll("'", "''")}'`;
 
-const TABLES = [
-  { table: "data.google_ads_daily_metrics", pk: ["stat_date", "customer_id", "campaign_id"] },
-  { table: "data.google_ads_daily_event_metrics", pk: ["stat_date", "customer_id", "campaign_id", "action"] },
+const ALL_TABLES = [
+  { key: "daily", table: "data.google_ads_daily_metrics", pk: ["stat_date", "customer_id", "campaign_id"] },
+  { key: "event", table: "data.google_ads_daily_event_metrics", pk: ["stat_date", "customer_id", "campaign_id", "action"] },
+  { key: "keyword", table: "data.google_ads_daily_keyword_metrics", pk: ["stat_date", "customer_id", "campaign_id", "ad_group_id", "criterion_id"] },
+  { key: "asset", table: "data.google_ads_daily_asset_metrics", pk: ["stat_date", "customer_id", "campaign_id", "source", "ad_group_id", "asset_group_id", "ad_id", "asset_id", "field_type"] },
 ] as const;
+const tableKeys = (argOf("--tables") ?? ALL_TABLES.map((t) => t.key).join(",")).split(",").map((k) => k.trim()).filter(Boolean);
+const unknownKeys = tableKeys.filter((k) => !ALL_TABLES.some((t) => t.key === k));
+if (unknownKeys.length || tableKeys.length === 0) {
+  console.error(`--tables 非法：${unknownKeys.join(",") || "(空)"}（可选 ${ALL_TABLES.map((t) => t.key).join(",")}）`);
+  process.exit(1);
+}
+const TABLES = ALL_TABLES.filter((t) => tableKeys.includes(t.key));
 
 const MIGRATIONS = [
   "20261201105000_google_ads_daily_metrics",
   "20261202110000_google_ads_event_conversions",
   "20261204100000_google_ads_daily_event_metrics",
+  "20261205100000_google_ads_keyword_asset_metrics",
 ];
 
 const BATCH = 200;
 const parts: string[] = [];
 parts.push(`-- Google Ads 投放数据发布包（${from} ~ ${to}，导出于 ${new Date().toISOString()}）`);
-parts.push(`-- 生成：npx tsx scripts/export-google-ads-sql.ts --from ${from} --to ${to}`);
+parts.push(`-- 生成：npx tsx scripts/export-google-ads-sql.ts --from ${from} --to ${to} --tables ${tableKeys.join(",")}`);
 parts.push(`-- 幂等：DDL 全部 IF NOT EXISTS / IF EXISTS；数据 ON CONFLICT DO UPDATE，可安全重跑`);
 parts.push("BEGIN;");
 parts.push("");

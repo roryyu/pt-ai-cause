@@ -1,6 +1,6 @@
 # 接口文档：Google Ads 日指标直查 & Public Campaign 读写
 
-覆盖五个机对机（无鉴权）接口：
+覆盖七个机对机（无鉴权）接口：
 
 | # | 服务 | 方法与路径 | 用途 |
 | --- | --- | --- | --- |
@@ -9,8 +9,10 @@
 | 3 | pt-ai-decision | `GET /api/v1/public/campaigns` | 全量全字段 Campaign 导出 + 各自最新快照预算 |
 | 4 | pt-ai-decision | `POST /api/v1/public/campaigns/:id` | 按 id 保存转化率目标 goal / 告警区域 gap |
 | 5 | pt-ai-cause | `POST /api/v1/daily-metrics-google-info` | 按 campaign_id 查询 conversions 对应指标及中文名称 |
+| 6 | pt-ai-cause | `POST /api/v1/daily-metrics-google-keyword-detail` | Google Ads **关键词**日指标明细直查（逐日逐账户逐计划逐广告组逐关键词，不聚合） |
+| 7 | pt-ai-cause | `POST /api/v1/daily-metrics-google-asset-detail` | Google Ads **素材**日指标明细直查（逐日逐账户逐计划逐来源逐素材逐素材位，不聚合） |
 
-> ⚠️ 五个接口均**不做会话鉴权**。decision 的两个 public 接口刻意不按工作区过滤，跨租户暴露/可写 `decision.campaigns`，仅用于受信任的外部集成；如需收敛，请在部署层（网关 / IP 白名单）限制访问。
+> ⚠️ 七个接口均**不做会话鉴权**。decision 的两个 public 接口刻意不按工作区过滤，跨租户暴露/可写 `decision.campaigns`，仅用于受信任的外部集成；如需收敛，请在部署层（网关 / IP 白名单）限制访问。
 
 ## 通用响应信封
 
@@ -582,10 +584,220 @@ curl -X POST 'http://localhost:3100/api/v1/daily-metrics-google-info' \
 
 ---
 
+## 6. POST /api/v1/daily-metrics-google-keyword-detail（pt-ai-cause）
+
+源码：`pt-ai-cause/app/api/v1/daily-metrics-google-keyword-detail/route.ts`
+
+读 `data.google_ads_daily_keyword_metrics`（`keyword_view`，仅 Search 广告系列有关键词），**不聚合**：按源表主键（`stat_date × customer_id × campaign_id × ad_group_id × criterion_id`）逐行返回从 `from` 起的每日明细。列规格复用同步模块 `KEYWORD_COLUMNS`（唯一来源，与建表迁移同构）：dim/text 列转 camelCase 维度键，int/micros/num 列按**原列名（snake_case）**`::float8` 原值直出。**无动态事件列**（事件表为计划粒度，与关键词主键不同，未拼接）。
+
+明细口径：
+- 一行 = 一个账户下一个计划一个广告组一个关键词的一天；
+- 窗口上限 **366 天**，返回行数上限 **20000**（超限静默截断，按 stat_date、campaign_id、ad_group_id、criterion_id、customer_id 升序）；
+- `to` 可省略，默认**今天（UTC）**；
+- `quality_score` 与三项子得分（`creative_quality_score` / `post_click_quality_score` / `search_predicted_ctr`）是**同步当时的快照**，不是按日历史值；按日历史值看 `historical_quality_score`；
+- 份额类字段为 0~1 比例，Google 对 <10% 统一返回 `0.0999`；
+- **关键词花费 ≠ Search 广告系列总花费**：`keyword_view` 只统计由关键词触发的流量，对账时不要直接对 Campaign 总花费（见 deploy_20261205.md §7）。
+
+### 请求体（application/json）
+
+与接口 2 完全一致：
+
+| 字段 | 类型 | 必填 | 约束 |
+| --- | --- | --- | --- |
+| `campaigns` | array | 是 | 1–50 个元素；每个元素 `name` 与 `externalId` 至少提供一个 |
+| `campaigns[].name` | string | 否* | 非空；按计划名精确匹配 `campaign_name` |
+| `campaigns[].externalId` | string | 否* | 非空；按 Google Campaign ID 精确匹配 `campaign_id` |
+| `from` | string | 是 | `YYYY-MM-DD`，且不晚于 `to` |
+| `to` | string | 否 | `YYYY-MM-DD`，缺省为今天（UTC）；`to - from ≤ 366` 天 |
+
+\* 单个 campaign 元素内 `name` / `externalId` 二选一（可都传）。
+
+```json
+{
+  "campaigns": [
+    { "name": "XC_Search_Competitor", "externalId": "23666557148" }
+  ],
+  "from": "2026-11-01",
+  "to": "2026-11-30"
+}
+```
+
+### 成功响应 `data`
+
+`{ rows, window }`，`window` 同接口 2。每行 **17 个维度键 + 20 个数值列**（以下示例为按源码契约构造的示意行，非实测响应）：
+
+```json
+{
+  "rows": [
+    {
+      "statDate": "2026-11-20",
+      "customerId": "9418580384",
+      "campaignId": "23666557148",
+      "adGroupId": "180000000001",
+      "criterionId": "900000000001",
+      "currencyCode": "USD",
+      "campaignName": "XC_Search_Competitor",
+      "campaignNetwork": "XC_Search_Competitor",
+      "advertisingChannelType": "SEARCH",
+      "adGroupName": "竞品词组",
+      "adGroupStatus": "ENABLED",
+      "keywordText": "example keyword",
+      "matchType": "EXACT",
+      "criterionStatus": "ENABLED",
+      "creativeQualityScore": "ABOVE_AVERAGE",
+      "postClickQualityScore": "AVERAGE",
+      "searchPredictedCtr": "ABOVE_AVERAGE",
+      "quality_score": 8,
+      "historical_quality_score": 7,
+      "effective_cpc_bid": 0.5,
+      "impressions": 1200,
+      "clicks": 96,
+      "cost_micros": 42000000,
+      "cost": 42,
+      "ctr": 0.08,
+      "average_cpc": 0.4375,
+      "interactions": 96,
+      "conversions": 3.5,
+      "conversions_value": 0,
+      "all_conversions": 9.25,
+      "all_conversions_value": 12,
+      "view_through_conversions": 0,
+      "cost_per_conversion": 12,
+      "search_impression_share": 0.35,
+      "search_rank_lost_impression_share": 0.2,
+      "absolute_top_impression_percentage": 0.4,
+      "top_impression_percentage": 0.75
+    }
+  ],
+  "window": { "from": "2026-11-01", "to": "2026-11-30" }
+}
+```
+
+行结构（维度键，camelCase）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `statDate` | string | 统计日期 `YYYY-MM-DD`（按各账户时区） |
+| `customerId` | string | Google Ads 客户账户 ID |
+| `campaignId` / `campaignName` | string | Google Campaign ID / 计划名称（源表原值） |
+| `campaignNetwork` | string | 匹配键：计划名命中入参 `name` 时回**计划名**，否则回 **campaign_id**（与接口 1/2 同规则） |
+| `adGroupId` / `adGroupName` / `adGroupStatus` | string | 广告组 ID / 名称 / 状态 |
+| `criterionId` | string | 关键词 criterion ID（主键之一） |
+| `currencyCode` | string | 账户结算币种（金额列以此为准） |
+| `advertisingChannelType` | string | 投放渠道类型（关键词行均为 `SEARCH`） |
+| `keywordText` / `matchType` / `criterionStatus` | string | 关键词文本 / 匹配类型（`EXACT` / `PHRASE` / `BROAD`）/ 关键词状态 |
+| `creativeQualityScore` / `postClickQualityScore` / `searchPredictedCtr` | string | 质量得分三项子得分（文本枚举快照，如 `ABOVE_AVERAGE` / `AVERAGE` / `BELOW_AVERAGE`，无值为空串） |
+
+数值列（snake_case，number，原值直出，无值为 `null`）：
+
+| 列名 | 说明 |
+| --- | --- |
+| `quality_score` | 质量得分（1~10，同步当时快照，无值落 0） |
+| `historical_quality_score` | 当日历史质量得分（无值落 0） |
+| `effective_cpc_bid` | 关键词有效 CPC 出价快照（账户币种） |
+| `impressions` / `clicks` / `cost_micros` / `cost` | 展示 / 点击 / 花费微单位 / 花费（账户币种，cost_micros ÷ 1e6） |
+| `ctr` / `average_cpc` | 点击率（0~1）/ 平均 CPC（当日当关键词原值） |
+| `interactions` | 互动数 |
+| `conversions` / `conversions_value` | 转化数 / 转化价值（Google 归因口径，可含小数） |
+| `all_conversions` / `all_conversions_value` | 全部转化数 / 全部转化价值 |
+| `view_through_conversions` | 浏览转化 |
+| `cost_per_conversion` | CPA（锚定「转化」列） |
+| `search_impression_share` / `search_rank_lost_impression_share` | 搜索展示份额 / 排名错失份额（0~1） |
+| `absolute_top_impression_percentage` / `top_impression_percentage` | 绝对首位 / 首位展示占比（0~1） |
+
+### 错误
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 400 | `INVALID_REQUEST` | campaigns 为空/超 50、name 与 externalId 均缺失、日期格式错误、from > to、窗口 > 366 天、JSON 解析失败 |
+| 500 | `INTERNAL_ERROR` | 数据库异常等 |
+
+---
+
+## 7. POST /api/v1/daily-metrics-google-asset-detail（pt-ai-cause）
+
+源码：`pt-ai-cause/app/api/v1/daily-metrics-google-asset-detail/route.ts`
+
+读 `data.google_ads_daily_asset_metrics`（`AD_ASSET` / `ASSET_GROUP` / `VIDEO` 三来源统一落表，`source` 列区分），**不聚合**：按源表主键（`stat_date × customer_id × campaign_id × source × ad_group_id × asset_group_id × ad_id × asset_id × field_type`）逐行返回从 `from` 起的每日明细。列规格复用同步模块 `ASSET_COLUMNS`（唯一来源）：dim/text 列转 camelCase 维度键，int/micros/num 列按**原列名（snake_case）**`::float8` 原值直出。**无动态事件列**。
+
+明细口径：
+- 一行 = 一个账户下一个计划一个来源下一个素材一个素材位的一天；
+- 窗口上限 **366 天**；素材粒度细（实测约 1250 行/日全量），返回行数上限放宽到 **100000**（超限静默截断，按 stat_date、campaign_id、source、ad_group_id、asset_group_id、ad_id、asset_id、customer_id 升序）；
+- `to` 可省略，默认**今天（UTC）**；
+- **素材指标不可相加**：每行是该素材参与展示的那部分流量，同一广告下多个素材的展示/花费会重叠；固定素材（LOGO、BUSINESS_NAME 等）往往等于整条广告的指标。排名请在同一 `fieldType` 内比较，不要按广告或 Campaign 把素材行加总；
+- `VIDEO` 来源没有素材 ID，`assetId` 记的是 **YouTube 视频 ID**，`fieldType` / `assetType` 固定为 `YOUTUBE_VIDEO`；跨来源按视频汇总请用 `youtubeVideoId`；
+- `performanceLabel` 仅 `AD_ASSET` 来源有值（BEST/GOOD/LOW/LEARNING/PENDING），`primaryStatus` 仅 `ASSET_GROUP` 来源有值，`video_quartile_*` 仅 `VIDEO` 来源有值（0~1 比例），其余来源落空串/0。
+
+### 请求体（application/json）
+
+与接口 2/6 完全一致（`campaigns` 1–50、`from` 必填、`to` 缺省今天 UTC、窗口 ≤366 天），示例：
+
+```json
+{
+  "campaigns": [
+    { "name": "XC_iOS", "externalId": "22485333261" }
+  ],
+  "from": "2026-11-01",
+  "to": "2026-11-30"
+}
+```
+
+### 成功响应 `data`
+
+`{ rows, window }`，`window` 同接口 2。每行 **27 个维度键 + 20 个数值列**。
+
+行结构（维度键，camelCase）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `statDate` | string | 统计日期 `YYYY-MM-DD`（按各账户时区） |
+| `customerId` | string | Google Ads 客户账户 ID |
+| `campaignId` / `campaignName` | string | Google Campaign ID / 计划名称（源表原值） |
+| `campaignNetwork` | string | 匹配键：计划名命中入参 `name` 时回**计划名**，否则回 **campaign_id**（与接口 1/2 同规则） |
+| `source` | string | 上游来源：`AD_ASSET`（ad_group_ad_asset_view：Search RSA 文案 / Demand Gen / App / Display）/ `ASSET_GROUP`（asset_group_asset：PMax）/ `VIDEO`（video：Video 广告系列） |
+| `adGroupId` / `adGroupName` | string | 广告组 ID / 名称（`ASSET_GROUP` 来源为空串） |
+| `assetGroupId` / `assetGroupName` | string | 素材组 ID / 名称（仅 `ASSET_GROUP` 来源有值） |
+| `adId` / `adType` / `adName` | string | 广告 ID / 类型 / 名称（`ASSET_GROUP` 来源为空串） |
+| `assetId` | string | 素材 ID（`VIDEO` 来源记 YouTube 视频 ID） |
+| `fieldType` | string | 素材位（如 `HEADLINE` / `DESCRIPTION` / `MARKETING_IMAGE` / `LOGO` / `YOUTUBE_VIDEO`） |
+| `currencyCode` | string | 账户结算币种（金额列以此为准） |
+| `advertisingChannelType` | string | 投放渠道类型（`SEARCH` / `DEMAND_GEN` / `MULTI_CHANNEL` / `PERFORMANCE_MAX` / `VIDEO`） |
+| `assetType` / `assetName` / `assetText` | string | 素材类型 / 名称 / 文案（文本素材才有 `assetText`） |
+| `imageUrl` / `youtubeVideoId` / `youtubeVideoTitle` | string | 图片全尺寸 URL / YouTube 视频 ID / 视频标题（无值为空串） |
+| `assetSource` / `pinnedField` | string | 素材来源 / 固定素材位（仅 `AD_ASSET` / `ASSET_GROUP` 相应字段） |
+| `performanceLabel` | string | 素材效果标签（仅 `AD_ASSET`：BEST/GOOD/LOW/LEARNING/PENDING） |
+| `primaryStatus` | string | 素材组素材主状态（仅 `ASSET_GROUP`） |
+
+数值列（snake_case，number，原值直出，无值为 `null`）：
+
+| 列名 | 说明 |
+| --- | --- |
+| `image_width` / `image_height` | 图片尺寸像素（非图片素材落 0） |
+| `video_duration_millis` | 视频时长毫秒（仅 `VIDEO` 来源） |
+| `impressions` / `clicks` / `cost_micros` / `cost` | 展示 / 点击 / 花费微单位 / 花费（账户币种） |
+| `ctr` | 点击率（0~1，当日当素材原值） |
+| `interactions` / `engagements` | 互动数（`VIDEO` 来源不支持，落 0）/ 互动量 |
+| `conversions` / `conversions_value` | 转化数 / 转化价值（Google 归因口径） |
+| `all_conversions` / `all_conversions_value` | 全部转化数 / 全部转化价值 |
+| `view_through_conversions` | 浏览转化 |
+| `video_trueview_views` | TrueView 视频观看数 |
+| `video_quartile_p25_rate` / `video_quartile_p50_rate` / `video_quartile_p75_rate` / `video_quartile_p100_rate` | 视频四分位完播率（0~1，仅 `VIDEO` 来源） |
+
+### 错误
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 400 | `INVALID_REQUEST` | campaigns 为空/超 50、name 与 externalId 均缺失、日期格式错误、from > to、窗口 > 366 天、JSON 解析失败 |
+| 500 | `INTERNAL_ERROR` | 数据库异常等 |
+
+> 接口 6/7 于 2026-12-04 新增，已通过镜像单测（`tests/daily-metrics-google-keyword-detail-api.test.ts` / `tests/daily-metrics-google-asset-detail-api.test.ts`，行契约 / SQL 形态 / 入参校验）；尚未按真实同步数据做本地活体实测，响应示例为按源码契约构造的示意。
+
+---
+
 ## 典型对接流程（decision ← cause）
 
 1. `GET /api/v1/public/campaigns` 拉取全量 Campaign，取 `name` / `externalCampaignId`；
-2. 组装 `campaigns: [{ name } 或 { externalId }]` 调 `POST /api/v1/daily-metrics-google` 查聚合日指标，或调 `POST /api/v1/daily-metrics-google-detail` 查逐账户逐计划每日明细（两者响应行键 `campaignNetwork` 均按名/外部键回匹配；明细接口 `to` 可省略，默认查到今天）；
+2. 组装 `campaigns: [{ name } 或 { externalId }]` 调 `POST /api/v1/daily-metrics-google` 查聚合日指标，或调 `POST /api/v1/daily-metrics-google-detail` 查逐账户逐计划每日明细（两者响应行键 `campaignNetwork` 均按名/外部键回匹配；明细接口 `to` 可省略，默认查到今天）；需要关键词/素材粒度时调接口 6/7（`daily-metrics-google-keyword-detail` / `daily-metrics-google-asset-detail`，入参与 `campaignNetwork` 规则同上）；
 3. 需要调整目标/告警阈值时 `POST /api/v1/public/campaigns/:id` 写回 `goal` / `gap`。
 
-*原接口文档基于 2026-12-02 源码核对生成；第 5 节已于 2026-12-04 精简为指标名称及中文名称契约；第 1/2 节已于 2026-12-04 按真实同步数据实测并更新示例（事件值口径 `all_conversions`，事件键形 `action_name(action_aliasname)`，见第 2 节末实测记录）。日指标唯一来源为 `pt-ai-cause/lib/server/integrations/google-ads-sync.ts` 的 `GOOGLE_ADS_METRICS`，字段变更以源码为准。*
+*原接口文档基于 2026-12-02 源码核对生成；第 5 节已于 2026-12-04 精简为指标名称及中文名称契约；第 1/2 节已于 2026-12-04 按真实同步数据实测并更新示例（事件值口径 `all_conversions`，事件键形 `action_name(action_aliasname)`，见第 2 节末实测记录）；第 6/7 节于 2026-12-04 新增（关键词/素材明细直查，列规格复用 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`）。日指标唯一来源为 `pt-ai-cause/lib/server/integrations/google-ads-sync.ts` 的 `GOOGLE_ADS_METRICS`（关键词/素材为同文件 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`），字段变更以源码为准。*

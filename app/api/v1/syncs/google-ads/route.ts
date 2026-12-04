@@ -29,7 +29,9 @@ const SyncGoogleAdsSchema = z
 /**
  * POST /api/v1/syncs/google-ads — 触发 Google Ads 投放数据同步（API → 本地 PG → 语义层）
  *
- * 粒度：日×客户账户×Campaign（每天每个 Campaign 一条），落 data.google_ads_daily_metrics。
+ * 粒度：日×客户账户×Campaign（每天每个 Campaign 一条），落 data.google_ads_daily_metrics；
+ * 同批落事件表（×转化动作）、关键词表（data.google_ads_daily_keyword_metrics）与
+ * 素材表（data.google_ads_daily_asset_metrics，含图片/视频/文案）。
  * 账户范围：数据源配置了经理账户（loginCustomerId）时，自动枚举其下全部启用投放客户账号逐个同步；
  * 「昨日」按各账户自己的时区计算。
  * 定时驱动方式（项目无常驻定时器，与 /api/v1/syncs/adjust 同一约定）：

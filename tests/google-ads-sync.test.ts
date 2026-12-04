@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 // 隔离 DB 与环境变量依赖（与 adjust-sync.test.ts 同模式）
@@ -9,7 +11,19 @@ vi.mock("@/lib/env", () => ({ env: { DATABASE_URL: "postgresql://localhost:5432/
 vi.mock("@/lib/db", () => ({ prisma: prismaMock }));
 
 import {
+  ASSET_COLUMNS,
+  ASSET_SOURCES,
+  ASSET_TABLE,
   GOOGLE_ADS_SYNC_FIELDS,
+  KEYWORD_COLUMNS,
+  KEYWORD_SYNC_FIELDS,
+  KEYWORD_TABLE,
+  assetRowToValues,
+  assetSyncFields,
+  buildAssetQuery,
+  buildCreateTableSql,
+  buildKeywordQuery,
+  keywordRowToValues,
   GoogleAdsSyncConfigError,
   buildDailyQuery,
   buildEventQuery,
@@ -227,5 +241,143 @@ describe("runGoogleAdsSync 配置守卫", () => {
 
   it("非法日期窗口在请求上游前抛错", async () => {
     await expect(runGoogleAdsSync({ from: "2026-05-01" })).rejects.toThrow();
+  });
+});
+// ─── 关键词表 / 素材表（data.google_ads_daily_keyword_metrics / data.google_ads_daily_asset_metrics） ───
+
+/** 从迁移文件解析某表的「列名 → 类型」（按出现顺序） */
+function migrationColumns(table: string): Array<[string, string]> {
+  const sql = readFileSync(resolve(__dirname, "../prisma/migrations/20261205100000_google_ads_keyword_asset_metrics/migration.sql"), "utf8");
+  const [schema, name] = table.split(".");
+  const start = sql.indexOf(`CREATE TABLE IF NOT EXISTS "${schema}"."${name}" (`);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const body = sql.slice(start, sql.indexOf("\n);", start));
+  return [...body.matchAll(/^\s+"([a-z0-9_]+)"\s+(.+?),?$/gm)].map((m) => [m[1] ?? "", (m[2] ?? "").replace(/\s+/g, " ").replace(/,$/, "")]);
+}
+
+describe("关键词/素材表列规格与迁移同构（防 ensureTable 与迁移漂移）", () => {
+  it.each([
+    [KEYWORD_TABLE, KEYWORD_COLUMNS],
+    [ASSET_TABLE, ASSET_COLUMNS],
+  ] as const)("%s：列名/顺序/类型与迁移逐列一致", (table, columns) => {
+    const expected = [...columns.map((c) => [c.col, c.type] as [string, string]), ["synced_at", "TIMESTAMPTZ NOT NULL DEFAULT now()"] as [string, string]];
+    expect(migrationColumns(table)).toEqual(expected);
+  });
+
+  it("buildCreateTableSql：主键为前 N 维（关键词 5 维 / 素材 9 维）", () => {
+    expect(buildCreateTableSql(KEYWORD_TABLE, KEYWORD_COLUMNS, 5)).toContain("PRIMARY KEY (stat_date, customer_id, campaign_id, ad_group_id, criterion_id)");
+    expect(buildCreateTableSql(ASSET_TABLE, ASSET_COLUMNS, 9))
+      .toContain("PRIMARY KEY (stat_date, customer_id, campaign_id, source, ad_group_id, asset_group_id, ad_id, asset_id, field_type)");
+  });
+});
+
+describe("关键词同步（keyword_view）", () => {
+  it("buildKeywordQuery：单日 + 仅有展示行；不含 keyword_view 不支持的预算错失份额", () => {
+    const q = buildKeywordQuery("2026-12-02");
+    expect(q).toContain("FROM keyword_view WHERE segments.date = '2026-12-02' AND metrics.impressions > 0");
+    expect(q).not.toContain("search_budget_lost_impression_share");
+    expect(new Set(KEYWORD_SYNC_FIELDS).size).toBe(KEYWORD_SYNC_FIELDS.length);
+    expect(() => buildKeywordQuery("2026-12-02' OR '1'='1")).toThrow();
+  });
+
+  it("keywordRowToValues：实测响应结构转换（micros/质量得分/枚举文本），主键缺失剔除", () => {
+    const row = {
+      customer: { id: "9418580384", currencyCode: "USD" },
+      campaign: { id: "23666557148", name: "XC_Search_Competitor", advertisingChannelType: "SEARCH" },
+      adGroup: { id: "195297283878", name: "PLUS", status: "ENABLED" },
+      adGroupCriterion: { criterionId: "4100146881", status: "ENABLED", effectiveCpcBidMicros: "10000", keyword: { text: "bingo plus", matchType: "PHRASE" }, qualityInfo: { qualityScore: 6, creativeQualityScore: "BELOW_AVERAGE", postClickQualityScore: "AVERAGE", searchPredictedCtr: "ABOVE_AVERAGE" } },
+      metrics: { impressions: "68", clicks: "4", costMicros: "3307095", averageCpc: 826773.75, historicalQualityScore: "6", searchImpressionShare: 0.0999 },
+      segments: { date: "2026-12-02" },
+    };
+    const v = keywordRowToValues(row)!;
+    const at = (col: string) => v[KEYWORD_COLUMNS.findIndex((c) => c.col === col)];
+    expect(v.slice(0, 5)).toEqual(["2026-12-02", "9418580384", "23666557148", "195297283878", "4100146881"]);
+    expect(at("keyword_text")).toBe("bingo plus");
+    expect(at("match_type")).toBe("PHRASE");
+    expect(at("quality_score")).toBe(6);
+    expect(at("historical_quality_score")).toBe(6);
+    expect(at("creative_quality_score")).toBe("BELOW_AVERAGE");
+    expect(at("effective_cpc_bid")).toBeCloseTo(0.01, 9);
+    expect(at("cost_micros")).toBe(3_307_095);
+    expect(at("cost")).toBeCloseTo(3.307095, 9);
+    expect(at("average_cpc")).toBeCloseTo(0.82677375, 9);
+    expect(at("conversions")).toBe(0);
+    expect(keywordRowToValues({ ...row, adGroupCriterion: {} })).toBeNull();
+  });
+});
+
+describe("素材同步（ad_group_ad_asset_view / asset_group_asset / video）", () => {
+  it("三来源各自的 FROM 与过滤；VIDEO 限定 Video 广告系列防与 AD_ASSET 重复", () => {
+    expect(buildAssetQuery("AD_ASSET", "2026-12-02")).toContain("FROM ad_group_ad_asset_view WHERE segments.date = '2026-12-02' AND metrics.impressions > 0");
+    expect(buildAssetQuery("ASSET_GROUP", "2026-12-02")).toContain("FROM asset_group_asset WHERE");
+    expect(buildAssetQuery("VIDEO", "2026-12-02")).toMatch(/FROM video WHERE .* AND campaign\.advertising_channel_type = 'VIDEO'$/);
+    expect(() => buildAssetQuery("AD_ASSET", "x")).toThrow();
+  });
+
+  it("字段集不含各资源不支持的字段（v26 探针实测）", () => {
+    expect(assetSyncFields("ASSET_GROUP")).not.toContain("asset_group_asset.performance_label");
+    expect(assetSyncFields("VIDEO")).not.toContain("metrics.interactions");
+    expect(assetSyncFields("AD_ASSET")).not.toContain("ad_group_ad_asset_view.primary_status");
+    for (const source of ASSET_SOURCES) {
+      const fields = assetSyncFields(source);
+      expect(fields.some((f) => f.startsWith("="))).toBe(false);
+      expect(new Set(fields).size).toBe(fields.length);
+      // 每个来源都不得引用别的资源专属字段
+      const foreign = { AD_ASSET: ["asset_group", "video."], ASSET_GROUP: ["ad_group_ad", "ad_group.", "video."], VIDEO: ["asset.", "asset_group", "ad_group_ad_asset_view"] }[source];
+      expect(fields.filter((f) => foreign.some((p) => f.startsWith(p)))).toEqual([]);
+    }
+  });
+
+  const pick = (values: unknown[], col: string) => values[ASSET_COLUMNS.findIndex((c) => c.col === col)];
+
+  it("AD_ASSET：App 视频素材（performance_label / YouTube 字段），PMax 专属列为默认值", () => {
+    const row = {
+      customer: { id: "9418580384", currencyCode: "USD" },
+      campaign: { id: "22485333261", name: "XC_iOS", advertisingChannelType: "MULTI_CHANNEL" },
+      adGroup: { id: "173965618210", name: "Ad group 1" },
+      adGroupAd: { ad: { id: "749268162163", type: "APP_AD" } },
+      asset: { id: "412655517539", type: "YOUTUBE_VIDEO", youtubeVideoAsset: { youtubeVideoId: "abc123", youtubeVideoTitle: "Hampasin ang Piñata" } },
+      adGroupAdAssetView: { fieldType: "YOUTUBE_VIDEO", performanceLabel: "BEST", source: "ADVERTISER" },
+      metrics: { impressions: "38103", clicks: "60", costMicros: "28307425", conversions: 18 },
+      segments: { date: "2026-12-02" },
+    };
+    const v = assetRowToValues("AD_ASSET", row)!;
+    expect(v.slice(0, 9)).toEqual(["2026-12-02", "9418580384", "22485333261", "AD_ASSET", "173965618210", "", "749268162163", "412655517539", "YOUTUBE_VIDEO"]);
+    expect(pick(v, "performance_label")).toBe("BEST");
+    expect(pick(v, "youtube_video_id")).toBe("abc123");
+    expect(pick(v, "primary_status")).toBe("");
+    expect(pick(v, "cost")).toBeCloseTo(28.307425, 9);
+    expect(pick(v, "video_quartile_p100_rate")).toBe(0);
+  });
+
+  it("ASSET_GROUP：PMax 素材落 asset_group_id，广告组/广告为空串", () => {
+    const row = {
+      customer: { id: "9418580384" }, campaign: { id: "24456763176", advertisingChannelType: "PERFORMANCE_MAX" },
+      assetGroup: { id: "6772793957", name: "Xmas-kv1" },
+      asset: { id: "303936225604", type: "TEXT", textAsset: { text: "No.1 Legit Gaming in PH" } },
+      assetGroupAsset: { fieldType: "HEADLINE", primaryStatus: "REMOVED", source: "ADVERTISER" },
+      metrics: { impressions: "4810", interactions: "1487" }, segments: { date: "2026-12-02" },
+    };
+    const v = assetRowToValues("ASSET_GROUP", row)!;
+    expect(v.slice(3, 9)).toEqual(["ASSET_GROUP", "", "6772793957", "", "303936225604", "HEADLINE"]);
+    expect(pick(v, "asset_text")).toBe("No.1 Legit Gaming in PH");
+    expect(pick(v, "primary_status")).toBe("REMOVED");
+    expect(pick(v, "interactions")).toBe(1487);
+  });
+
+  it("VIDEO：asset_id 记 YouTube 视频 ID，field_type/asset_type 为常量 YOUTUBE_VIDEO，含完播率", () => {
+    const row = {
+      customer: { id: "9418580384" }, campaign: { id: "24191660310", advertisingChannelType: "VIDEO" },
+      adGroup: { id: "196705564541" }, adGroupAd: { ad: { id: "832575570612", type: "VIDEO_RESPONSIVE_AD" } },
+      video: { id: "VOm1VOhprc0", title: "Angpao", durationMillis: "34261" },
+      metrics: { impressions: "397164", videoQuartileP100Rate: 0.0497, videoTrueviewViews: "4277" }, segments: { date: "2026-12-02" },
+    };
+    const v = assetRowToValues("VIDEO", row)!;
+    expect(v.slice(3, 9)).toEqual(["VIDEO", "196705564541", "", "832575570612", "VOm1VOhprc0", "YOUTUBE_VIDEO"]);
+    expect(pick(v, "asset_type")).toBe("YOUTUBE_VIDEO");
+    expect(pick(v, "youtube_video_id")).toBe("VOm1VOhprc0");
+    expect(pick(v, "video_duration_millis")).toBe(34261);
+    expect(pick(v, "video_quartile_p100_rate")).toBe(0.0497);
+    expect(assetRowToValues("VIDEO", { ...row, video: {} })).toBeNull();
   });
 });
