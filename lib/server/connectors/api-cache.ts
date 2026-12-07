@@ -43,6 +43,8 @@ export interface CachedApiCallResult extends ApiCallResult {
 export interface CachedRestRequestOptions {
   /** 数据源 ID（缓存归属与限流维度） */
   sourceId: string;
+  /** 调用方取消信号，贯穿缓存读写、限流与上游请求。 */
+  signal?: AbortSignal;
   /** 覆盖默认 TTL（秒）；缺省按 date_period 推断 */
   ttlSeconds?: number;
   /** 是否跳过限流等待（脚本/测试场景） */
@@ -221,7 +223,7 @@ export async function cachedRestRequest(
   const startedAt = Date.now();
   const timeout = config.protocol === "ga4" || config.protocol === "google_ads" ? GOOGLE_QUERY_TIMEOUT_MS : API_QUERY_TIMEOUT_MS;
   try {
-    return await withDeadline((signal) => cachedRequestWithinDeadline(config, input, options, signal), timeout);
+    return await withDeadline((signal) => cachedRequestWithinDeadline(config, input, options, signal), timeout, options.signal);
   } catch (error) {
     if (!(error instanceof QueryTimeoutError)) throw error;
     return { status: 504, body: { error: error.message, code: error.code }, contentType: "application/json",

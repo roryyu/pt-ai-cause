@@ -188,6 +188,21 @@ describe("初始化与总超时", () => {
     expect((await executeGoogleAdsRequest(config, request("accounts"))).status).toBe(200);
   });
 
+  it("调用方取消缓存请求时停止上游查询且不写缓存", async () => {
+    const controller = new AbortController();
+    const reason = new Error("请求已取消");
+    sdk.request.mockImplementationOnce(async ({ signal }) => {
+      controller.abort(reason);
+      expect(signal.aborted).toBe(true);
+      throw signal.reason;
+    });
+    await expect(cachedRestRequest(config, request("report", report), {
+      sourceId: source.id, skipThrottle: true, signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(sdk.request).toHaveBeenCalledTimes(1);
+    expect(prisma.apiQueryCache.upsert).not.toHaveBeenCalled();
+  });
+
   it("请求总超时会发出取消信号，迟到结果不写缓存或继续下游查询", async () => {
     vi.useFakeTimers();
     let finish!: (value: object) => void;

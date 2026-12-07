@@ -1,14 +1,16 @@
 import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { ApiError, handleApiError, ok, readJson } from "@/lib/server/api-runtime";
+import { cachedRestRequest } from "@/lib/server/connectors/api-cache";
 import {
-  executeGoogleAdsRequest, GoogleAdsCustomerIdSchema, googleAdsConversionInfoScopeSchema, googleAdsSourceConfig,
+  GoogleAdsCustomerIdSchema, googleAdsConversionInfoScopeSchema, googleAdsSourceConfig,
 } from "@/lib/server/connectors/google-ads";
 
 /**
  * POST /api/v1/daily-metrics-google-info — 内网机对机，无会话鉴权。
  * 入参：{ campaign_id: "23666557148", from?: "YYYY-MM-DD", to?: "YYYY-MM-DD" }。
- * 用本地日报定位客户账户，再通过 ADC 实时查询转化动作；不写数据库、不触发同步。
+ * 用本地日报定位客户账户，再通过 ADC 查询转化动作；不写业务数据、不触发同步。
+ * 复用 PostgreSQL 查询缓存：相同数据源、账户及规范化入参的成功结果缓存 24 小时。
  * 默认查询账户时区最近 30 个完整日。解释实际报表组成，不以无数据推断未配置目标。
  * 和 daily-metrics-google 一样，仅供可信集成使用，部署层须限制访问。
  */
@@ -31,8 +33,8 @@ const ConfigSchema = z.object({
 export async function POST(request: Request) {
   try {
     const input = BodySchema.parse(await readJson<unknown>(request));
-    const sources = await prisma.$queryRawUnsafe<Array<{ config: unknown }>>(
-      "SELECT config FROM cause.data_sources WHERE name = $1 AND type = $2 LIMIT 1", "Google Ads", "api",
+    const sources = await prisma.$queryRawUnsafe<Array<{ id: string; config: unknown }>>(
+      "SELECT id, config FROM cause.data_sources WHERE name = $1 AND type = $2 LIMIT 1", "Google Ads", "api",
     );
     let rawConfig = sources[0]?.config;
     if (typeof rawConfig === "string") {
@@ -50,9 +52,9 @@ export async function POST(request: Request) {
     const customerId = accounts[0]?.customer_id ?? (!config.loginCustomerId ? config.customerId : undefined);
     if (!customerId) throw new ApiError(404, "CAMPAIGN_ACCOUNT_NOT_FOUND", "尚未同步该 Campaign，无法定位客户账户，请先同步 Google Ads 日报");
     if (!GoogleAdsCustomerIdSchema.safeParse(customerId).success) throw new ApiError(503, "INVALID_CAMPAIGN_ACCOUNT", "Campaign 的客户账户记录无效");
-    const response = await executeGoogleAdsRequest(googleAdsSourceConfig(customerId, config.loginCustomerId), {
+    const response = await cachedRestRequest(googleAdsSourceConfig(customerId, config.loginCustomerId), {
       method: "POST", path: "conversionInfo", body: input,
-    }, request.signal);
+    }, { sourceId: sources[0]!.id, signal: request.signal });
     if (response.status !== 200) {
       const failure = response.body as { error?: string; code?: string; codes?: string[] };
       if (response.status === 404 && failure.code === "CAMPAIGN_NOT_FOUND") {
