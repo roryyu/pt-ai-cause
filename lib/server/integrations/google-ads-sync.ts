@@ -28,7 +28,10 @@
  *    data.google_ads_daily_event_metrics（action/action_name/action_aliasname 快照）；
  *    再拉关键词（keyword_view → data.google_ads_daily_keyword_metrics）与素材
  *    （ad_group_ad_asset_view / asset_group_asset / video 三来源 → data.google_ads_daily_asset_metrics），
- *    两表均只落当日有展示的行（迁移 20261205100000_google_ads_keyword_asset_metrics）
+ *    两表均只落当日有展示的行（迁移 20261205100000_google_ads_keyword_asset_metrics）；
+ *    最后拉搜索词（search_term_view：搜索词×触发关键词，criterion_id 对齐关键词表；
+ *    campaign_search_term_view：PMax 搜索词 → data.google_ads_daily_searchkey_metrics，
+ *    迁移 20261208100000_google_ads_searchkey_metrics）。options.tables 可只同步部分表（回补省配额）
  * 5. 挂载语义模型「Google Ads 投放日指标」（cause.semantic_models）
  * 6. 补录 Google Ads 口径指标定义（cause.metrics，ON CONFLICT 幂等）
  *
@@ -131,7 +134,8 @@ const EVENT_DIM_COUNT = 4;
 // 与 prisma/migrations/20261205100000_google_ads_keyword_asset_metrics 同构，改列须两边同步
 // （tests/google-ads-sync.test.ts 逐列核对迁移文件，漂移即失败）。
 
-type ColKind = "dim" | "text" | "int" | "micros" | "num";
+/** criterion：从资源名 customers/X/adGroupCriteria/{adGroupId}~{criterionId} 解析关键词 criterion_id（主键维） */
+type ColKind = "dim" | "text" | "int" | "micros" | "num" | "criterion";
 /** 列规格：col 本地列名、kind 落库转换、type 建表类型（不含列名） */
 export interface SyncColumnSpec { col: string; kind: ColKind; type: string }
 
@@ -277,6 +281,67 @@ export const ASSET_COLUMNS: ReadonlyArray<SyncColumnSpec & { src: Partial<Record
 ];
 const ASSET_DIM_COUNT = 9;
 
+// ─── 搜索词表列规格（与 prisma/migrations/20261208100000_google_ads_searchkey_metrics 同构） ──────
+
+export const SEARCHKEY_TABLE = "data.google_ads_daily_searchkey_metrics";
+
+/**
+ * 搜索词表两个上游来源（v26 活体探针验证，2026-12-08）：
+ * - KEYWORD：search_term_view（Search 广告系列）。每行 = 搜索词 × 触发它的关键词，
+ *   segments.keyword.ad_group_criterion 解析出 criterion_id，与关键词表主键对齐可直接关联
+ * - PMAX：campaign_search_term_view（Performance Max，无关键词，只到 Campaign 级）。
+ *   该资源也返回 Search 广告系列行（与 KEYWORD 重复），故限定 PERFORMANCE_MAX
+ */
+export const SEARCHKEY_SOURCES = ["KEYWORD", "PMAX"] as const;
+export type SearchkeySource = (typeof SEARCHKEY_SOURCES)[number];
+
+const SEARCHKEY_FROM: Record<SearchkeySource, { resource: string; extraWhere: string }> = {
+  KEYWORD: { resource: "search_term_view", extraWhere: "" },
+  PMAX: { resource: "campaign_search_term_view", extraWhere: " AND campaign.advertising_channel_type = 'PERFORMANCE_MAX'" },
+};
+const BOTH_SOURCES = (field: string): Record<SearchkeySource, string> => ({ KEYWORD: field, PMAX: field });
+
+/**
+ * 搜索词表列规格（src 语义同素材表：字段路径 / "=" 常量 / 缺省落默认值）。顺序 = INSERT 列顺序：9 主键维在前。
+ * 主键含 search_term_match_type：同一搜索词 × 关键词可按不同匹配方式各出一行（实测 12-02 有 23 组），
+ * match_source 实测由 match_type 决定，一并入主键防上游拆分导致批内主键冲突。
+ */
+export const SEARCHKEY_COLUMNS: ReadonlyArray<SyncColumnSpec & { src: Partial<Record<SearchkeySource, string>> }> = [
+  { col: "stat_date", kind: "dim", type: SQL_DATE_PK, src: BOTH_SOURCES("segments.date") },
+  { col: "customer_id", kind: "dim", type: SQL_TEXT_PK, src: BOTH_SOURCES("customer.id") },
+  { col: "campaign_id", kind: "dim", type: SQL_TEXT_PK, src: BOTH_SOURCES("campaign.id") },
+  { col: "source", kind: "dim", type: SQL_TEXT_PK, src: { KEYWORD: "=KEYWORD", PMAX: "=PMAX" } },
+  { col: "ad_group_id", kind: "dim", type: SQL_TEXT_PK_EMPTY, src: { KEYWORD: "ad_group.id" } },
+  { col: "criterion_id", kind: "criterion", type: SQL_TEXT_PK_EMPTY, src: { KEYWORD: "segments.keyword.ad_group_criterion" } },
+  { col: "search_term", kind: "dim", type: SQL_TEXT_PK, src: { KEYWORD: "search_term_view.search_term", PMAX: "campaign_search_term_view.search_term" } },
+  { col: "search_term_match_type", kind: "dim", type: SQL_TEXT_PK_EMPTY, src: { KEYWORD: "segments.search_term_match_type" } },
+  { col: "search_term_match_source", kind: "dim", type: SQL_TEXT_PK_EMPTY, src: BOTH_SOURCES("segments.search_term_match_source") },
+  { col: "currency_code", kind: "text", type: SQL_TEXT, src: BOTH_SOURCES("customer.currency_code") },
+  { col: "campaign_name", kind: "text", type: SQL_TEXT, src: BOTH_SOURCES("campaign.name") },
+  { col: "advertising_channel_type", kind: "text", type: SQL_TEXT, src: BOTH_SOURCES("campaign.advertising_channel_type") },
+  { col: "ad_group_name", kind: "text", type: SQL_TEXT, src: { KEYWORD: "ad_group.name" } },
+  { col: "keyword_text", kind: "text", type: SQL_TEXT, src: { KEYWORD: "segments.keyword.info.text" } },
+  { col: "keyword_match_type", kind: "text", type: SQL_TEXT, src: { KEYWORD: "segments.keyword.info.match_type" } },
+  { col: "search_term_status", kind: "text", type: SQL_TEXT, src: { KEYWORD: "search_term_view.status" } },
+  { col: "impressions", kind: "int", type: SQL_BIGINT, src: BOTH_SOURCES("metrics.impressions") },
+  { col: "clicks", kind: "int", type: SQL_BIGINT, src: BOTH_SOURCES("metrics.clicks") },
+  { col: "cost_micros", kind: "int", type: SQL_BIGINT, src: BOTH_SOURCES("metrics.cost_micros") },
+  { col: "cost", kind: "micros", type: SQL_MONEY, src: BOTH_SOURCES("metrics.cost_micros") },
+  { col: "ctr", kind: "num", type: SQL_RATE, src: BOTH_SOURCES("metrics.ctr") },
+  { col: "average_cpc", kind: "micros", type: SQL_MONEY, src: BOTH_SOURCES("metrics.average_cpc") },
+  { col: "interactions", kind: "int", type: SQL_BIGINT, src: BOTH_SOURCES("metrics.interactions") },
+  { col: "conversions", kind: "num", type: SQL_CONV, src: BOTH_SOURCES("metrics.conversions") },
+  { col: "conversions_value", kind: "num", type: SQL_CONV, src: BOTH_SOURCES("metrics.conversions_value") },
+  { col: "all_conversions", kind: "num", type: SQL_CONV, src: BOTH_SOURCES("metrics.all_conversions") },
+  { col: "all_conversions_value", kind: "num", type: SQL_CONV, src: BOTH_SOURCES("metrics.all_conversions_value") },
+  { col: "view_through_conversions", kind: "int", type: SQL_BIGINT, src: BOTH_SOURCES("metrics.view_through_conversions") },
+];
+const SEARCHKEY_DIM_COUNT = 9;
+
+/** 可选同步的表（默认全部；回补单表时用 tables 限定，节省 API 配额） */
+export const SYNC_TABLE_KEYS = ["daily", "event", "keyword", "asset", "searchkey"] as const;
+export type SyncTableKey = (typeof SYNC_TABLE_KEYS)[number];
+
 /** 语义模型指标定义（唯一来源：语义层挂载与 daily-metrics-google 直查接口共用，改口径只改这里） */
 export interface GoogleAdsMetricDef { id: string; name: string; column: string; agg: "sum" | "avg"; unit: string; description: string }
 export const GOOGLE_ADS_METRICS: GoogleAdsMetricDef[] = [
@@ -332,6 +397,8 @@ export interface GoogleAdsSyncOptions {
   from?: string;
   /** 绝对区间止（YYYY-MM-DD，含端点）；须与 from 同时提供 */
   to?: string;
+  /** 只同步这些表（缺省全部五张）；回补单表时限定，避免重拉其余表浪费 API 配额 */
+  tables?: readonly SyncTableKey[];
   /** 进度日志回调（CLI / API 各自的输出通道） */
   onLog?: (message: string) => void;
 }
@@ -349,6 +416,8 @@ export interface GoogleAdsSyncAccountResult {
   keywordUpserted: number;
   /** 本账户本次素材表 upsert 行数（三来源合计） */
   assetUpserted: number;
+  /** 本账户本次搜索词表 upsert 行数（KEYWORD + PMAX 合计） */
+  searchkeyUpserted: number;
   /** 本账户重试后仍失败的日期 */
   failedDays: string[];
 }
@@ -367,6 +436,8 @@ export interface GoogleAdsSyncResult {
   keywordUpserted: number;
   /** 本次素材表 upsert 行数（各分块累加，三来源合计） */
   assetUpserted: number;
+  /** 本次搜索词表 upsert 行数（各分块累加，两来源合计） */
+  searchkeyUpserted: number;
   /** 分块（账户×天）总数 */
   chunks: number;
   /** 重试后仍失败、已跳过的分块（customerId:date，可单独重跑） */
@@ -472,6 +543,8 @@ export function eventRowToValues(row: Record<string, unknown>): unknown[] | null
 /** 单值落库转换（缺失指标记 0，属性缺失记空串；int 四舍五入，micros ÷1e6） */
 function convertValue(raw: unknown, kind: ColKind): unknown {
   if (kind === "dim" || kind === "text") return String(raw ?? "");
+  // adGroupCriteria 资源名末段为 {adGroupId}~{criterionId}，取 ~ 后部分；格式不符记空串（由主键必填校验剔除）
+  if (kind === "criterion") return String(raw ?? "").match(/\/adGroupCriteria\/\d+~(\d+)$/)?.[1] ?? "";
   const n = Number(raw ?? 0);
   const v = Number.isFinite(n) ? n : 0;
   if (kind === "int") return Math.round(v);
@@ -502,9 +575,27 @@ export function keywordRowToValues(row: Record<string, unknown>): unknown[] | nu
   return values.slice(0, KEYWORD_DIM_COUNT).every((v) => v !== "") ? values : null;
 }
 
+/** 多来源列规格（素材表 / 搜索词表共用）：src 为各来源的字段路径或 "=" 常量 */
+type SourcedColumns<S extends string> = ReadonlyArray<SyncColumnSpec & { src: Partial<Record<S, string>> }>;
+
+/** 某来源的 GAQL 字段集（跳过常量与该来源缺省列，去重） */
+function sourcedFields<S extends string>(columns: SourcedColumns<S>, source: S): string[] {
+  return [...new Set(columns.map((c) => c.src[source]).filter((f): f is string => !!f && !f.startsWith("=")))];
+}
+
+/** 多来源行 → 落库值（常量列取 "=" 后文本，来源缺省列落默认值）；required 列为空串返回 null 剔除 */
+function sourcedRowToValues<S extends string>(columns: SourcedColumns<S>, source: S, row: Record<string, unknown>, required: readonly string[]): unknown[] | null {
+  const values = columns.map(({ src, kind }) => {
+    const spec = src[source];
+    if (spec?.startsWith("=")) return convertValue(spec.slice(1), kind);
+    return convertValue(spec ? fieldValue(row, spec) : undefined, kind);
+  });
+  return required.every((col) => values[columns.findIndex((c) => c.col === col)] !== "") ? values : null;
+}
+
 /** 某来源的素材 GAQL 字段集（跳过常量与该来源缺省列，去重） */
 export function assetSyncFields(source: AssetSource): string[] {
-  return [...new Set(ASSET_COLUMNS.map((c) => c.src[source]).filter((f): f is string => !!f && !f.startsWith("=")))];
+  return sourcedFields(ASSET_COLUMNS, source);
 }
 
 /** 单日某来源素材 GAQL（仅当日有展示的行；VIDEO 限定 Video 广告系列防与 AD_ASSET 重复） */
@@ -519,13 +610,43 @@ export function buildAssetQuery(source: AssetSource, date: string): string {
  * 必填主键维（日期/账户/计划/来源/素材/素材位）缺失返回 null 剔除（容器类主键维允许空串）。
  */
 export function assetRowToValues(source: AssetSource, row: Record<string, unknown>): unknown[] | null {
-  const values = ASSET_COLUMNS.map(({ src, kind }) => {
-    const spec = src[source];
-    if (spec?.startsWith("=")) return convertValue(spec.slice(1), kind);
-    return convertValue(spec ? fieldValue(row, spec) : undefined, kind);
-  });
-  const required = ["stat_date", "customer_id", "campaign_id", "source", "asset_id", "field_type"];
-  return required.every((col) => values[ASSET_COLUMNS.findIndex((c) => c.col === col)] !== "") ? values : null;
+  return sourcedRowToValues(ASSET_COLUMNS, source, row, ["stat_date", "customer_id", "campaign_id", "source", "asset_id", "field_type"]);
+}
+
+/** 某来源的搜索词 GAQL 字段集 */
+export function searchkeySyncFields(source: SearchkeySource): string[] {
+  return sourcedFields(SEARCHKEY_COLUMNS, source);
+}
+
+/** 单日某来源搜索词 GAQL（仅当日有展示的行；PMAX 限定 Performance Max 防与 KEYWORD 重复） */
+export function buildSearchkeyQuery(source: SearchkeySource, date: string): string {
+  if (!ABS_DATE_RE.test(date)) throw new Error(`非法日期（需 YYYY-MM-DD）：${date}`);
+  const { resource, extraWhere } = SEARCHKEY_FROM[source];
+  return `SELECT ${searchkeySyncFields(source).join(", ")} FROM ${resource} WHERE segments.date = '${date}' AND metrics.impressions > 0${extraWhere}`;
+}
+
+/** 搜索词主键必填列：KEYWORD 来源须能关联到关键词（ad_group_id + criterion_id），PMAX 无关键词 */
+const SEARCHKEY_REQUIRED: Record<SearchkeySource, readonly string[]> = {
+  KEYWORD: ["stat_date", "customer_id", "campaign_id", "source", "ad_group_id", "criterion_id", "search_term"],
+  PMAX: ["stat_date", "customer_id", "campaign_id", "source", "search_term"],
+};
+
+/** 搜索词行 → 落库值（顺序 = SEARCHKEY_COLUMNS；必填主键维缺失返回 null 剔除） */
+export function searchkeyRowToValues(source: SearchkeySource, row: Record<string, unknown>): unknown[] | null {
+  return sourcedRowToValues(SEARCHKEY_COLUMNS, source, row, SEARCHKEY_REQUIRED[source]);
+}
+
+/**
+ * 批内主键查重：同一 INSERT ... ON CONFLICT 内主键重复会令整批报错。上游粒度实测唯一，
+ * 若出现重复说明上游新增了拆分维度，抛错（该日记入 failedDays）而非静默丢行，便于发现后补主键。
+ */
+export function assertUniqueKeys(valueRows: unknown[][], dimCount: number, label: string): void {
+  const seen = new Set<string>();
+  for (const r of valueRows) {
+    const key = JSON.stringify(r.slice(0, dimCount));
+    if (seen.has(key)) throw new Error(`${label} 主键重复：${key}（上游粒度变化，需补充主键维度）`);
+    seen.add(key);
+  }
 }
 
 /** 由列规格生成兜底建表 DDL（与迁移同构；主键 = 前 dimCount 列） */
@@ -730,6 +851,15 @@ async function ensureKeywordAssetTables(): Promise<void> {
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadam_video ON ${ASSET_TABLE}(youtube_video_id)`);
 }
 
+/** 幂等建搜索词表（DDL 由列规格生成，与迁移 20261208100000_google_ads_searchkey_metrics 同构） */
+async function ensureSearchkeyTable(): Promise<void> {
+  await prisma.$executeRawUnsafe(buildCreateTableSql(SEARCHKEY_TABLE, SEARCHKEY_COLUMNS, SEARCHKEY_DIM_COUNT));
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadsk_campaign ON ${SEARCHKEY_TABLE}(campaign_id)`);
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadsk_customer ON ${SEARCHKEY_TABLE}(customer_id)`);
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadsk_keyword ON ${SEARCHKEY_TABLE}(ad_group_id, criterion_id)`);
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadsk_term ON ${SEARCHKEY_TABLE}(search_term)`);
+}
+
 /** 批量幂等 upsert（ON CONFLICT 主键维 DO UPDATE 全指标/属性）；返回受影响行数 */
 async function upsertBatch(table: string, cols: readonly string[], dimCount: number, valueRows: unknown[][]): Promise<number> {
   const colCount = cols.length;
@@ -763,6 +893,10 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   const log = options.onLog ?? (() => undefined);
   // 日期窗口早校验（不依赖账户时区的部分）：非法入参在请求上游/读库前拒绝
   if ((options.from !== undefined) !== (options.to !== undefined)) throw new Error("from 与 to 必须同时提供（YYYY-MM-DD）");
+  const unknownTables = (options.tables ?? []).filter((t) => !(SYNC_TABLE_KEYS as readonly string[]).includes(t));
+  if (unknownTables.length) throw new Error(`未知表：${unknownTables.join(",")}（可选 ${SYNC_TABLE_KEYS.join(",")}）`);
+  const tables = new Set<SyncTableKey>(options.tables?.length ? options.tables : SYNC_TABLE_KEYS);
+  const want = (key: SyncTableKey) => tables.has(key);
 
   // ─── 1. 读取数据源配置（init-google-ads-source.ts 注册） ──────────────────────
   const sources = await prisma.$queryRawUnsafe<Array<{ id: string; config: unknown }>>(
@@ -806,12 +940,16 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   await ensureEventTable();
   log(`→ 确保 ${KEYWORD_TABLE} / ${ASSET_TABLE} 表存在（关键词 5 维 / 素材 9 维主键）...`);
   await ensureKeywordAssetTables();
+  log(`→ 确保 ${SEARCHKEY_TABLE} 表存在（搜索词 9 维主键）...`);
+  await ensureSearchkeyTable();
+  if (tables.size < SYNC_TABLE_KEYS.length) log(`→ 本次仅同步：${[...tables].join(", ")}`);
 
-  // ─── 4. 账户×天分块拉取 + upsert（先日报表后事件表；单账户单日失败不阻断整批） ───
+  // ─── 4. 账户×天分块拉取 + upsert（日报 → 事件 → 关键词 → 素材 → 搜索词；单账户单日失败不阻断整批） ───
   let upserted = 0;
   let eventUpserted = 0;
   let keywordUpserted = 0;
   let assetUpserted = 0;
+  let searchkeyUpserted = 0;
   let chunks = 0;
   const failedDays: string[] = [];
   const accountResults: GoogleAdsSyncAccountResult[] = [];
@@ -822,45 +960,81 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     let accountEventUpserted = 0;
     let accountKeywordUpserted = 0;
     let accountAssetUpserted = 0;
+    let accountSearchkeyUpserted = 0;
     const accountFailed: string[] = [];
     log(`→ 账户 ${account.id}「${account.name}」回补 ${dates.length} 天（${dates[0]} … ${dates[dates.length - 1]}）...`);
     for (const date of dates) {
       try {
-        // 先同步日报表 data.google_ads_daily_metrics
-        const rows = await searchAll(auth, account.id, loginCustomerId, buildDailyQuery(date));
-        // 主键关键列缺失的行剔除（正常响应必含 segments.date / campaign.id）
-        const valid = rows.filter((r) => fieldValue(r, "segments.date") && fieldValue(r, "campaign.id"));
-        const n = valid.length ? await upsertBatch(TABLE, INSERT_COLS, DIM_COUNT, valid.map(rowToValues)) : 0;
-        upserted += n;
-        accountUpserted += n;
-        // 再同步事件表 data.google_ads_daily_event_metrics（全部转化动作，主键缺失行剔除）
-        const eventRows = await searchAll(auth, account.id, loginCustomerId, buildEventQuery(date));
-        const eventValues = eventRows.map(eventRowToValues).filter((v): v is unknown[] => v !== null);
-        const en = eventValues.length ? await upsertBatch(EVENT_TABLE, EVENT_INSERT_COLS, EVENT_DIM_COUNT, eventValues) : 0;
-        eventUpserted += en;
-        accountEventUpserted += en;
-        // 关键词表 data.google_ads_daily_keyword_metrics（keyword_view，当日有展示的关键词）
-        const keywordRows = await searchAll(auth, account.id, loginCustomerId, buildKeywordQuery(date));
-        const keywordValues = keywordRows.map(keywordRowToValues).filter((v): v is unknown[] => v !== null);
-        const kn = keywordValues.length ? await upsertBatch(KEYWORD_TABLE, KEYWORD_COLUMNS.map((c) => c.col), KEYWORD_DIM_COUNT, keywordValues) : 0;
-        keywordUpserted += kn;
-        accountKeywordUpserted += kn;
-        // 素材表 data.google_ads_daily_asset_metrics（三来源依次拉取，统一 upsert）
-        const assetCounts: string[] = [];
-        let an = 0;
-        for (const source of ASSET_SOURCES) {
-          const assetRows = await searchAll(auth, account.id, loginCustomerId, buildAssetQuery(source, date));
-          const assetValues = assetRows.map((r) => assetRowToValues(source, r)).filter((v): v is unknown[] => v !== null);
-          an += assetValues.length ? await upsertBatch(ASSET_TABLE, ASSET_COLUMNS.map((c) => c.col), ASSET_DIM_COUNT, assetValues) : 0;
-          assetCounts.push(`${source} ${assetValues.length}`);
+        // 本日各表落库摘要与拉到的有效行数（全部为 0 视为无数据日）
+        const summary: string[] = [];
+        let dayRows = 0;
+        if (want("daily")) {
+          // 日报表 data.google_ads_daily_metrics
+          const rows = await searchAll(auth, account.id, loginCustomerId, buildDailyQuery(date));
+          // 主键关键列缺失的行剔除（正常响应必含 segments.date / campaign.id）
+          const valid = rows.filter((r) => fieldValue(r, "segments.date") && fieldValue(r, "campaign.id"));
+          const n = valid.length ? await upsertBatch(TABLE, INSERT_COLS, DIM_COUNT, valid.map(rowToValues)) : 0;
+          upserted += n;
+          accountUpserted += n;
+          dayRows += valid.length;
+          summary.push(`日报 ${valid.length} 行 upsert ${n}`);
         }
-        assetUpserted += an;
-        accountAssetUpserted += an;
-        if (valid.length === 0 && eventValues.length === 0 && keywordValues.length === 0 && an === 0) {
+        if (want("event")) {
+          // 事件表 data.google_ads_daily_event_metrics（全部转化动作，主键缺失行剔除）
+          const eventRows = await searchAll(auth, account.id, loginCustomerId, buildEventQuery(date));
+          const eventValues = eventRows.map(eventRowToValues).filter((v): v is unknown[] => v !== null);
+          const en = eventValues.length ? await upsertBatch(EVENT_TABLE, EVENT_INSERT_COLS, EVENT_DIM_COUNT, eventValues) : 0;
+          eventUpserted += en;
+          accountEventUpserted += en;
+          dayRows += eventValues.length;
+          summary.push(`事件 ${eventValues.length} 行 upsert ${en}`);
+        }
+        if (want("keyword")) {
+          // 关键词表 data.google_ads_daily_keyword_metrics（keyword_view，当日有展示的关键词）
+          const keywordRows = await searchAll(auth, account.id, loginCustomerId, buildKeywordQuery(date));
+          const keywordValues = keywordRows.map(keywordRowToValues).filter((v): v is unknown[] => v !== null);
+          const kn = keywordValues.length ? await upsertBatch(KEYWORD_TABLE, KEYWORD_COLUMNS.map((c) => c.col), KEYWORD_DIM_COUNT, keywordValues) : 0;
+          keywordUpserted += kn;
+          accountKeywordUpserted += kn;
+          dayRows += keywordValues.length;
+          summary.push(`关键词 ${keywordValues.length} 行 upsert ${kn}`);
+        }
+        if (want("asset")) {
+          // 素材表 data.google_ads_daily_asset_metrics（三来源依次拉取，统一 upsert）
+          const assetCounts: string[] = [];
+          let an = 0;
+          for (const source of ASSET_SOURCES) {
+            const assetRows = await searchAll(auth, account.id, loginCustomerId, buildAssetQuery(source, date));
+            const assetValues = assetRows.map((r) => assetRowToValues(source, r)).filter((v): v is unknown[] => v !== null);
+            an += assetValues.length ? await upsertBatch(ASSET_TABLE, ASSET_COLUMNS.map((c) => c.col), ASSET_DIM_COUNT, assetValues) : 0;
+            dayRows += assetValues.length;
+            assetCounts.push(`${source} ${assetValues.length}`);
+          }
+          assetUpserted += an;
+          accountAssetUpserted += an;
+          summary.push(`素材（${assetCounts.join(" / ")}）upsert ${an}`);
+        }
+        if (want("searchkey")) {
+          // 搜索词表 data.google_ads_daily_searchkey_metrics（KEYWORD：搜索词×触发关键词；PMAX：Campaign 级）
+          const searchkeyCounts: string[] = [];
+          let sn = 0;
+          for (const source of SEARCHKEY_SOURCES) {
+            const termRows = await searchAll(auth, account.id, loginCustomerId, buildSearchkeyQuery(source, date));
+            const termValues = termRows.map((r) => searchkeyRowToValues(source, r)).filter((v): v is unknown[] => v !== null);
+            assertUniqueKeys(termValues, SEARCHKEY_DIM_COUNT, `搜索词 ${source}`);
+            sn += termValues.length ? await upsertBatch(SEARCHKEY_TABLE, SEARCHKEY_COLUMNS.map((c) => c.col), SEARCHKEY_DIM_COUNT, termValues) : 0;
+            dayRows += termValues.length;
+            searchkeyCounts.push(`${source} ${termValues.length}`);
+          }
+          searchkeyUpserted += sn;
+          accountSearchkeyUpserted += sn;
+          summary.push(`搜索词（${searchkeyCounts.join(" / ")}）upsert ${sn}`);
+        }
+        if (dayRows === 0) {
           log(`   ${account.id}/${date}：无数据行（Google 省略无指标日），跳过`);
           continue;
         }
-        log(`   ${account.id}/${date}：日报 ${valid.length} 行 upsert ${n}；事件 ${eventValues.length} 行 upsert ${en}；关键词 ${keywordValues.length} 行 upsert ${kn}；素材（${assetCounts.join(" / ")}）upsert ${an}`);
+        log(`   ${account.id}/${date}：${summary.join("；")}`);
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         failedDays.push(`${account.id}:${date}`);
@@ -869,7 +1043,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
         log(`   ⚠️ ${account.id}/${date} 失败：${msg}`);
       }
     }
-    accountResults.push({ customerId: account.id, customerName: account.name, currencyCode: account.currencyCode, timeZone: account.timeZone, upserted: accountUpserted, eventUpserted: accountEventUpserted, keywordUpserted: accountKeywordUpserted, assetUpserted: accountAssetUpserted, failedDays: accountFailed });
+    accountResults.push({ customerId: account.id, customerName: account.name, currencyCode: account.currencyCode, timeZone: account.timeZone, upserted: accountUpserted, eventUpserted: accountEventUpserted, keywordUpserted: accountKeywordUpserted, assetUpserted: accountAssetUpserted, searchkeyUpserted: accountSearchkeyUpserted, failedDays: accountFailed });
   }
 
   // ─── 5. 语义模型挂载（先删后插，幂等） ─────────────────────────────────────
@@ -963,15 +1137,15 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   log(
     `✅ 同步完成：库内 ${totalsOut?.days ?? 0} 天 / ${totalsOut?.rows ?? 0} 行 / ${totalsOut?.campaigns ?? 0} 个 Campaign` +
     ` / 总点击 ${totalsOut?.clicks.toLocaleString() ?? 0} / 总花费 ${(totalsOut?.cost ?? 0).toFixed(2)}（账户币种）` +
-    ` / 总转化 ${totalsOut?.conversions.toFixed(1) ?? 0}（本次 ${accounts.length} 账户 ${chunks} 分块 upsert 日报 ${upserted} 行 / 事件 ${eventUpserted} 行 / 关键词 ${keywordUpserted} 行 / 素材 ${assetUpserted} 行，失败 ${failedDays.length} 块）`,
+    ` / 总转化 ${totalsOut?.conversions.toFixed(1) ?? 0}（本次 ${accounts.length} 账户 ${chunks} 分块 upsert 日报 ${upserted} 行 / 事件 ${eventUpserted} 行 / 关键词 ${keywordUpserted} 行 / 素材 ${assetUpserted} 行 / 搜索词 ${searchkeyUpserted} 行，失败 ${failedDays.length} 块）`,
   );
   for (const warning of warnings) log(`⚠️ ${warning}`);
 
-  const skipped = upserted === 0 && eventUpserted === 0 && keywordUpserted === 0 && assetUpserted === 0 && failedDays.length === 0 ? "区间无数据（Google 省略无指标日）" : undefined;
+  const skipped = upserted === 0 && eventUpserted === 0 && keywordUpserted === 0 && assetUpserted === 0 && searchkeyUpserted === 0 && failedDays.length === 0 ? "区间无数据（Google 省略无指标日）" : undefined;
   return {
     ok: failedDays.length < chunks,
     datePeriod, accounts: accountResults,
-    upserted, eventUpserted, keywordUpserted, assetUpserted, chunks, failedDays,
+    upserted, eventUpserted, keywordUpserted, assetUpserted, searchkeyUpserted, chunks, failedDays,
     ...(skipped ? { skipped } : {}),
     warnings, totals: totalsOut,
   };

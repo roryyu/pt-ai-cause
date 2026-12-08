@@ -8,6 +8,7 @@ import {
 } from "@/lib/server/api-runtime";
 import {
   GoogleAdsSyncConfigError,
+  SYNC_TABLE_KEYS,
   runGoogleAdsSync,
 } from "@/lib/server/integrations/google-ads-sync";
 
@@ -20,6 +21,8 @@ const SyncGoogleAdsSchema = z
     from: z.string().regex(ISO_DATE).optional(),
     /** 绝对区间止（YYYY-MM-DD，含端点）；须与 from 同时提供 */
     to: z.string().regex(ISO_DATE).optional(),
+    /** 只同步部分表（缺省全部）：daily / event / keyword / asset / searchkey */
+    tables: z.array(z.enum(SYNC_TABLE_KEYS)).min(1).optional(),
   })
   .refine((d) => Boolean(d.from) === Boolean(d.to), {
     message: "from 与 to 必须同时提供",
@@ -31,7 +34,8 @@ const SyncGoogleAdsSchema = z
  *
  * 粒度：日×客户账户×Campaign（每天每个 Campaign 一条），落 data.google_ads_daily_metrics；
  * 同批落事件表（×转化动作）、关键词表（data.google_ads_daily_keyword_metrics）与
- * 素材表（data.google_ads_daily_asset_metrics，含图片/视频/文案）。
+ * 素材表（data.google_ads_daily_asset_metrics，含图片/视频/文案）与
+ * 搜索词表（data.google_ads_daily_searchkey_metrics，搜索词×触发关键词 / PMax 搜索词）。
  * 账户范围：数据源配置了经理账户（loginCustomerId）时，自动枚举其下全部启用投放客户账号逐个同步；
  * 「昨日」按各账户自己的时区计算。
  * 定时驱动方式（项目无常驻定时器，与 /api/v1/syncs/adjust 同一约定）：
@@ -39,6 +43,7 @@ const SyncGoogleAdsSchema = z
  *   0 10 * * * curl -X POST http://localhost:3100/api/v1/syncs/google-ads
  * （每日拉账户时区的昨日数据；幂等可重跑。转化回传延迟需回补时 -d '{"days":3}'）
  * 回补历史中段用绝对区间：-d '{"from":"2026-05-01","to":"2026-05-30"}'
+ * 只回补部分表（省 API 配额）：-d '{"from":"2026-10-01","to":"2026-12-07","tables":["searchkey"]}'
  */
 export async function POST(request: Request) {
   try {

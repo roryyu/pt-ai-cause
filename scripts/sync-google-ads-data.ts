@@ -8,12 +8,14 @@
  * 运行：npx tsx scripts/sync-google-ads-data.ts [--days N | --from YYYY-MM-DD --to YYYY-MM-DD]
  *   --days N       回补近 N 天（默认 1：仅昨日，按各账户时区；转化回传延迟可放大）
  *   --from / --to  回补绝对日期区间（含端点，YYYY-MM-DD，账户时区）；同时提供时优先于 --days
+ *   --tables       只同步部分表（逗号分隔，缺省全部）：daily,event,keyword,asset,searchkey
+ *                  例：单独回补搜索词 --from 2026-10-01 --to 2026-12-07 --tables searchkey（省 API 配额）
  * 账户范围：数据源配置了经理账户（loginCustomerId）时自动枚举其下全部启用客户账号逐个同步
  * 前置：.env GOOGLE_APPLICATION_CREDENTIALS（ADC）+ 已注册 Google Ads 数据源默认账户
  *      （npx tsx scripts/init-google-ads-source.ts --customer-id ... [--login-customer-id ...]）
  * 幂等：重复执行为 upsert（PK stat_date×customer_id×campaign_id），可安全重跑。
  */
-export {}; // 标记为模块（顶层 await 需要）
+import type { SyncTableKey } from "../lib/server/integrations/google-ads-sync"; // 仅类型，编译期擦除，不影响 .env 先加载
 
 process.loadEnvFile?.();
 
@@ -25,11 +27,14 @@ const fromIdx = process.argv.indexOf("--from");
 const toIdx = process.argv.indexOf("--to");
 const from = fromIdx >= 0 ? process.argv[fromIdx + 1] : undefined;
 const to = toIdx >= 0 ? process.argv[toIdx + 1] : undefined;
+// --tables 解析（逗号分隔；非法表名由 runGoogleAdsSync 校验报错）
+const tablesIdx = process.argv.indexOf("--tables");
+const tables = tablesIdx >= 0 ? (process.argv[tablesIdx + 1] ?? "").split(",").map((t) => t.trim()).filter(Boolean) : undefined;
 
 // 动态导入：确保 .env 先于 env 校验加载（静态 import 会提升先于 loadEnvFile 执行）
 const { runGoogleAdsSync } = await import("../lib/server/integrations/google-ads-sync");
 
-runGoogleAdsSync({ days, from, to, onLog: console.log })
+runGoogleAdsSync({ days, from, to, tables: tables as SyncTableKey[] | undefined, onLog: console.log })
   .then((result) => {
     if (result.skipped) console.log(`（本次跳过：${result.skipped}）`);
     process.exit(result.ok ? 0 : 1);

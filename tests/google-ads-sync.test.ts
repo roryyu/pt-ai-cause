@@ -18,6 +18,13 @@ import {
   KEYWORD_COLUMNS,
   KEYWORD_SYNC_FIELDS,
   KEYWORD_TABLE,
+  SEARCHKEY_COLUMNS,
+  SEARCHKEY_SOURCES,
+  SEARCHKEY_TABLE,
+  assertUniqueKeys,
+  buildSearchkeyQuery,
+  searchkeyRowToValues,
+  searchkeySyncFields,
   assetRowToValues,
   assetSyncFields,
   buildAssetQuery,
@@ -246,8 +253,8 @@ describe("runGoogleAdsSync 配置守卫", () => {
 // ─── 关键词表 / 素材表（data.google_ads_daily_keyword_metrics / data.google_ads_daily_asset_metrics） ───
 
 /** 从迁移文件解析某表的「列名 → 类型」（按出现顺序） */
-function migrationColumns(table: string): Array<[string, string]> {
-  const sql = readFileSync(resolve(__dirname, "../prisma/migrations/20261205100000_google_ads_keyword_asset_metrics/migration.sql"), "utf8");
+function migrationColumns(table: string, migration = "20261205100000_google_ads_keyword_asset_metrics"): Array<[string, string]> {
+  const sql = readFileSync(resolve(__dirname, `../prisma/migrations/${migration}/migration.sql`), "utf8");
   const [schema, name] = table.split(".");
   const start = sql.indexOf(`CREATE TABLE IF NOT EXISTS "${schema}"."${name}" (`);
   expect(start).toBeGreaterThanOrEqual(0);
@@ -379,5 +386,81 @@ describe("素材同步（ad_group_ad_asset_view / asset_group_asset / video）",
     expect(pick(v, "video_duration_millis")).toBe(34261);
     expect(pick(v, "video_quartile_p100_rate")).toBe(0.0497);
     expect(assetRowToValues("VIDEO", { ...row, video: {} })).toBeNull();
+  });
+});
+
+// ─── 搜索词表（data.google_ads_daily_searchkey_metrics） ──────────────────────
+
+describe("搜索词同步（search_term_view / campaign_search_term_view）", () => {
+  it("列规格与迁移 20261208100000 逐列一致；主键 9 维", () => {
+    const expected = [...SEARCHKEY_COLUMNS.map((c) => [c.col, c.type] as [string, string]), ["synced_at", "TIMESTAMPTZ NOT NULL DEFAULT now()"] as [string, string]];
+    expect(migrationColumns(SEARCHKEY_TABLE, "20261208100000_google_ads_searchkey_metrics")).toEqual(expected);
+    expect(buildCreateTableSql(SEARCHKEY_TABLE, SEARCHKEY_COLUMNS, 9))
+      .toContain("PRIMARY KEY (stat_date, customer_id, campaign_id, source, ad_group_id, criterion_id, search_term, search_term_match_type, search_term_match_source)");
+  });
+
+  it("两来源各自的 FROM；PMAX 限定 Performance Max 防与 KEYWORD 重复", () => {
+    expect(buildSearchkeyQuery("KEYWORD", "2026-12-02")).toMatch(/FROM search_term_view WHERE segments\.date = '2026-12-02' AND metrics\.impressions > 0$/);
+    expect(buildSearchkeyQuery("PMAX", "2026-12-02")).toMatch(/FROM campaign_search_term_view WHERE .* AND campaign\.advertising_channel_type = 'PERFORMANCE_MAX'$/);
+    expect(() => buildSearchkeyQuery("KEYWORD", "2026-12-02' OR '1'='1")).toThrow();
+    for (const source of SEARCHKEY_SOURCES) {
+      const fields = searchkeySyncFields(source);
+      expect(new Set(fields).size).toBe(fields.length);
+      expect(fields.some((f) => f.startsWith("="))).toBe(false);
+    }
+    // PMax 资源无广告组/关键词字段
+    expect(searchkeySyncFields("PMAX").filter((f) => f.startsWith("ad_group") || f.startsWith("segments.keyword") || f.startsWith("search_term_view"))).toEqual([]);
+    expect(searchkeySyncFields("KEYWORD").filter((f) => f.startsWith("campaign_search_term_view"))).toEqual([]);
+  });
+
+  const pick = (values: unknown[], col: string) => values[SEARCHKEY_COLUMNS.findIndex((c) => c.col === col)];
+
+  it("KEYWORD：criterion_id 从 ad_group_criterion 资源名解析，可与关键词表主键对齐", () => {
+    const row = {
+      customer: { id: "9418580384", currencyCode: "USD" },
+      campaign: { id: "23666557148", name: "XC_Search_Competitor", advertisingChannelType: "SEARCH" },
+      adGroup: { id: "195297283878", name: "PLUS" },
+      searchTermView: { searchTerm: "bingo plus apk download", status: "NONE" },
+      segments: {
+        date: "2026-12-02", searchTermMatchType: "PHRASE", searchTermMatchSource: "ADVERTISER_PROVIDED_KEYWORD",
+        keyword: { info: { text: "bingo plus", matchType: "PHRASE" }, adGroupCriterion: "customers/9418580384/adGroupCriteria/195297283878~4100146881" },
+      },
+      metrics: { impressions: "1", clicks: "1", costMicros: "866332", ctr: 1, averageCpc: 866332, interactions: "1", conversions: 0 },
+    };
+    const v = searchkeyRowToValues("KEYWORD", row)!;
+    expect(v.slice(0, 9)).toEqual(["2026-12-02", "9418580384", "23666557148", "KEYWORD", "195297283878", "4100146881", "bingo plus apk download", "PHRASE", "ADVERTISER_PROVIDED_KEYWORD"]);
+    expect(pick(v, "keyword_text")).toBe("bingo plus");
+    expect(pick(v, "keyword_match_type")).toBe("PHRASE");
+    expect(pick(v, "search_term_status")).toBe("NONE");
+    expect(pick(v, "cost")).toBeCloseTo(0.866332, 9);
+    expect(pick(v, "average_cpc")).toBeCloseTo(0.866332, 9);
+    // 关键词资源名缺失/格式不符 → 无法关联关键词，剔除
+    expect(searchkeyRowToValues("KEYWORD", { ...row, segments: { ...row.segments, keyword: { adGroupCriterion: "bad" } } })).toBeNull();
+    expect(searchkeyRowToValues("KEYWORD", { ...row, searchTermView: { searchTerm: "" } })).toBeNull();
+  });
+
+  it("PMAX：无关键词，广告组/关键词列为空串", () => {
+    const row = {
+      customer: { id: "9418580384", currencyCode: "USD" },
+      campaign: { id: "24456763176", name: "XC-PMAX-Xmas", advertisingChannelType: "PERFORMANCE_MAX" },
+      campaignSearchTermView: { searchTerm: "777 casino" },
+      segments: { date: "2026-12-02", searchTermMatchSource: "PERFORMANCE_MAX" },
+      metrics: { impressions: "3", clicks: "1", costMicros: "450000", conversions: 2 },
+    };
+    const v = searchkeyRowToValues("PMAX", row)!;
+    expect(v.slice(0, 9)).toEqual(["2026-12-02", "9418580384", "24456763176", "PMAX", "", "", "777 casino", "", "PERFORMANCE_MAX"]);
+    expect(pick(v, "keyword_text")).toBe("");
+    expect(pick(v, "conversions")).toBe(2);
+  });
+
+  it("assertUniqueKeys：批内主键重复抛错（防 ON CONFLICT 同批二次命中）", () => {
+    expect(() => assertUniqueKeys([["a", 1, "x"], ["a", 2, "x"]], 2, "t")).not.toThrow();
+    expect(() => assertUniqueKeys([["a", 1, "x"], ["a", 1, "y"]], 2, "t")).toThrow(/主键重复/);
+  });
+});
+
+describe("runGoogleAdsSync tables 选项", () => {
+  it("未知表名在请求上游前拒绝", async () => {
+    await expect(runGoogleAdsSync({ tables: ["nope" as never] })).rejects.toThrow(/未知表/);
   });
 });

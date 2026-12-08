@@ -1,6 +1,6 @@
 # 接口文档：Google Ads 日指标直查 & Public Campaign 读写
 
-覆盖七个机对机（无鉴权）接口：
+覆盖八个机对机（无鉴权）接口：
 
 | # | 服务 | 方法与路径 | 用途 |
 | --- | --- | --- | --- |
@@ -11,8 +11,9 @@
 | 5 | pt-ai-cause | `POST /api/v1/daily-metrics-google-info` | 按 campaign_id 查询 conversions 对应指标及中文名称 |
 | 6 | pt-ai-cause | `POST /api/v1/daily-metrics-google-keyword-detail` | Google Ads **关键词**日指标明细直查（逐日逐账户逐计划逐广告组逐关键词，不聚合） |
 | 7 | pt-ai-cause | `POST /api/v1/daily-metrics-google-asset-detail` | Google Ads **素材**日指标明细直查（逐日逐账户逐计划逐来源逐素材逐素材位，不聚合） |
+| 8 | pt-ai-cause | `POST /api/v1/daily-metrics-google-searchkey-detail` | Google Ads **搜索词**日指标明细直查（逐日逐计划逐关键词逐搜索词，不聚合；可与接口 6 按关键词主键对齐） |
 
-> ⚠️ 七个接口均**不做会话鉴权**。decision 的两个 public 接口刻意不按工作区过滤，跨租户暴露/可写 `decision.campaigns`，仅用于受信任的外部集成；如需收敛，请在部署层（网关 / IP 白名单）限制访问。
+> ⚠️ 八个接口均**不做会话鉴权**。decision 的两个 public 接口刻意不按工作区过滤，跨租户暴露/可写 `decision.campaigns`，仅用于受信任的外部集成；如需收敛，请在部署层（网关 / IP 白名单）限制访问。
 
 ## 通用响应信封
 
@@ -794,10 +795,150 @@ curl -X POST 'http://localhost:3100/api/v1/daily-metrics-google-info' \
 
 ---
 
+## 8. POST /api/v1/daily-metrics-google-searchkey-detail（pt-ai-cause）
+
+源码：`pt-ai-cause/app/api/v1/daily-metrics-google-searchkey-detail/route.ts`
+
+读 `data.google_ads_daily_searchkey_metrics`，**不聚合**：按源表主键（`stat_date × customer_id × campaign_id × source × ad_group_id × criterion_id × search_term × search_term_match_type × search_term_match_source`）逐行返回从 `from` 起的每日明细。列规格复用同步模块 `SEARCHKEY_COLUMNS`（唯一来源，与建表迁移同构）：维度列转 camelCase 键，int/micros/num 列按**原列名（snake_case）**`::float8` 原值直出。**无动态事件列**。
+
+两个来源（`source` 列区分）：
+- `KEYWORD`：Search 广告系列（`search_term_view`）。一行 = 一个搜索词 × 触发它的关键词的一天；
+- `PMAX`：Performance Max（`campaign_search_term_view`），无关键词，只到 Campaign 级，`adGroupId` / `criterionId` / `keyword*` / `searchTermMatchType` 为空串。
+
+**与关键词（接口 6）的关系**：
+- `KEYWORD` 行的 `adGroupId + criterionId` 就是触发它的关键词，与接口 6 的行按 `statDate + customerId + campaignId + adGroupId + criterionId` 一一对齐；本接口行内也冗余带了触发关键词的 `keywordText` / `keywordMatchType`，不对齐也能直接看。
+- 一个关键词带出多个搜索词；同一搜索词也可能被多个关键词触发，各占一行（行间不重叠，可直接加总）。
+- 只看某几个关键词带来的搜索词：传 `criterionIds`（取自接口 6 的 `criterionId`）。
+- `keywordMatchType` 是关键词本身的匹配类型（EXACT / PHRASE / BROAD）；`searchTermMatchType` 是这次搜索实际的匹配方式，多了近似变体 `NEAR_EXACT` / `NEAR_PHRASE` 和 `AI_MAX`。`searchTermMatchSource = AI_MAX_BROAD_MATCH` 表示 AI Max 扩展出来的词（例：关键词 `bingo plus`（EXACT）经 AI Max 带出搜索词 `789 bingo app apk`）。
+
+明细口径：
+- 窗口上限 **366 天**；返回行数上限 **100000**。超限时 `truncated: true`（按 stat_date、campaign_id、source、ad_group_id、criterion_id、search_term… 升序截断），调用方应缩小窗口或加过滤条件；
+- `to` 可省略，默认**今天（UTC）**；
+- **数据量大**：单个 Search 计划实测 4k~6k 行/日（例：`XC_Search_Competitor` 2026-10 整月超过 10 万行），其中约 86% 为零点击长尾。只关心花费/转化时传 `minClicks: 1`，行数降到约 1/10，花费与转化不变（零点击行花费为 0）；
+- **覆盖率 < 100%**：Google 会隐去低搜索量的搜索词，搜索词花费合计略低于关键词 / Campaign 花费（Search 约 97.5% 对关键词表，PMax 约 74% 对 Campaign，见 deploy_20261208.md §7），不要直接对 Campaign 总花费对账；
+- `searchTermStatus`（ADDED / EXCLUDED / ADDED_EXCLUDED / NONE）为**同步当时的快照**。
+
+### 请求体（application/json）
+
+`campaigns` / `from` / `to` 与接口 2/6/7 完全一致，另有三个可选过滤：
+
+| 字段 | 类型 | 必填 | 约束 |
+| --- | --- | --- | --- |
+| `campaigns` | array | 是 | 1–50 个元素；每个元素 `name`（计划名）与 `externalId`（Google Campaign ID）至少提供一个 |
+| `from` | string | 是 | `YYYY-MM-DD`，且不晚于 `to` |
+| `to` | string | 否 | `YYYY-MM-DD`，缺省为今天（UTC）；`to - from ≤ 366` 天 |
+| `source` | string | 否 | `KEYWORD` / `PMAX`，缺省两者都返回 |
+| `criterionIds` | string[] | 否 | 1–500 个数字字符串；只返回这些关键词带来的搜索词（PMAX 行无关键词，传了即不返回） |
+| `minClicks` | integer | 否 | ≥0，缺省 0（全部）；传 1 过滤零点击长尾 |
+
+```json
+{
+  "campaigns": [{ "externalId": "23666557148" }],
+  "from": "2026-12-01",
+  "to": "2026-12-07",
+  "minClicks": 1
+}
+```
+
+### 成功响应 `data`
+
+`{ rows, truncated, window }`，`window` 同接口 2。每行 **17 个维度键 + 12 个数值列**。以下为本地真实同步数据实测行（2026-12-02）：
+
+```json
+{
+  "rows": [
+    {
+      "statDate": "2026-12-02",
+      "campaignNetwork": "23666557148",
+      "customerId": "9418580384",
+      "campaignId": "23666557148",
+      "source": "KEYWORD",
+      "adGroupId": "195297283878",
+      "criterionId": "11751400565",
+      "searchTerm": "789 bingo app apk",
+      "searchTermMatchType": "AI_MAX",
+      "searchTermMatchSource": "AI_MAX_BROAD_MATCH",
+      "currencyCode": "USD",
+      "campaignName": "XC_Search_Competitor",
+      "advertisingChannelType": "SEARCH",
+      "adGroupName": "PLUS",
+      "keywordText": "bingo plus",
+      "keywordMatchType": "EXACT",
+      "searchTermStatus": "NONE",
+      "impressions": 6,
+      "clicks": 1,
+      "cost_micros": 1338154,
+      "cost": 1.338154,
+      "ctr": 0.16666667,
+      "average_cpc": 1.338154,
+      "interactions": 1,
+      "conversions": 0,
+      "conversions_value": 0,
+      "all_conversions": 0,
+      "all_conversions_value": 0,
+      "view_through_conversions": 0
+    }
+  ],
+  "truncated": false,
+  "window": { "from": "2026-12-01", "to": "2026-12-07" }
+}
+```
+
+行结构（维度键，camelCase）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `statDate` | string | 统计日期 `YYYY-MM-DD`（按各账户时区） |
+| `customerId` | string | Google Ads 客户账户 ID |
+| `campaignId` / `campaignName` | string | Google Campaign ID / 计划名称（源表原值） |
+| `campaignNetwork` | string | 匹配键：计划名命中入参 `name` 时回**计划名**，否则回 **campaign_id**（与接口 1/2 同规则） |
+| `source` | string | `KEYWORD`（Search，关键词触发）/ `PMAX`（Performance Max） |
+| `adGroupId` / `adGroupName` | string | 广告组 ID / 名称（`PMAX` 为空串） |
+| `criterionId` | string | 触发关键词的 criterion ID，与接口 6 的 `criterionId` 对应（`PMAX` 为空串） |
+| `searchTerm` | string | 用户实际搜索词 |
+| `searchTermMatchType` | string | 实际匹配方式：`EXACT` / `NEAR_EXACT` / `PHRASE` / `NEAR_PHRASE` / `BROAD` / `AI_MAX`（`PMAX` 为空串） |
+| `searchTermMatchSource` | string | `ADVERTISER_PROVIDED_KEYWORD`（关键词触发）/ `AI_MAX_BROAD_MATCH`（AI Max 扩展）/ `PERFORMANCE_MAX` |
+| `currencyCode` | string | 账户结算币种（金额列以此为准） |
+| `advertisingChannelType` | string | `SEARCH` / `PERFORMANCE_MAX` |
+| `keywordText` / `keywordMatchType` | string | 触发关键词文本 / 关键词自身匹配类型（`PMAX` 为空串） |
+| `searchTermStatus` | string | 搜索词是否已加为关键词 / 否定词（同步时快照，`PMAX` 为空串） |
+
+数值列（snake_case，number，原值直出，无值为 `null`）：
+
+| 列名 | 说明 |
+| --- | --- |
+| `impressions` / `clicks` / `cost_micros` / `cost` | 展示 / 点击 / 花费微单位 / 花费（账户币种，cost_micros ÷ 1e6） |
+| `ctr` / `average_cpc` | 点击率（0~1）/ 平均 CPC（当日当行原值） |
+| `interactions` | 互动数 |
+| `conversions` / `conversions_value` | 转化数 / 转化价值（Google 归因口径，可含小数） |
+| `all_conversions` / `all_conversions_value` | 全部转化数 / 全部转化价值 |
+| `view_through_conversions` | 浏览转化 |
+
+### 错误
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 400 | `INVALID_REQUEST` | campaigns 为空/超 50、name 与 externalId 均缺失、日期格式错误、from > to、窗口 > 366 天、`source` 非 KEYWORD/PMAX、`criterionIds` 非数字或超 500、`minClicks` 为负、JSON 解析失败 |
+| 500 | `INTERNAL_ERROR` | 数据库异常等 |
+
+### 实测记录（2026-12-08，本地真实同步数据，直接调用路由）
+
+| 请求 | 行数 | 花费 | 耗时 |
+| --- | --- | --- | --- |
+| `externalId: 23666557148`，12-02 单日 | 6,176 | 548.53 | 225 ms |
+| `name: XC_Search_Competitor`，12-02 单日，`minClicks: 1` | 559 | 548.53（与不过滤相同） | 23 ms |
+| 同计划，11-01 ~ 12-07，`criterionIds: ["4100146881"]` | 2,247 | 410.77 | 163 ms |
+| `name: XC-PMAX-Xmas`，12-01 ~ 12-07，`source: PMAX` | 9,382 | 25,928.51 | 243 ms |
+| `externalId: 23666557148`，10 月整月 | 100,000（`truncated: true`） | — | 2.4 s |
+
+单测：`tests/daily-metrics-google-searchkey-detail-api.test.ts`（行契约 / SQL 形态 / 可选过滤透传 / 截断 / 入参校验，5 例）。
+
+---
+
 ## 典型对接流程（decision ← cause）
 
 1. `GET /api/v1/public/campaigns` 拉取全量 Campaign，取 `name` / `externalCampaignId`；
-2. 组装 `campaigns: [{ name } 或 { externalId }]` 调 `POST /api/v1/daily-metrics-google` 查聚合日指标，或调 `POST /api/v1/daily-metrics-google-detail` 查逐账户逐计划每日明细（两者响应行键 `campaignNetwork` 均按名/外部键回匹配；明细接口 `to` 可省略，默认查到今天）；需要关键词/素材粒度时调接口 6/7（`daily-metrics-google-keyword-detail` / `daily-metrics-google-asset-detail`，入参与 `campaignNetwork` 规则同上）；
+2. 组装 `campaigns: [{ name } 或 { externalId }]` 调 `POST /api/v1/daily-metrics-google` 查聚合日指标，或调 `POST /api/v1/daily-metrics-google-detail` 查逐账户逐计划每日明细（两者响应行键 `campaignNetwork` 均按名/外部键回匹配；明细接口 `to` 可省略，默认查到今天）；需要关键词/素材/搜索词粒度时调接口 6/7/8（`daily-metrics-google-keyword-detail` / `daily-metrics-google-asset-detail` / `daily-metrics-google-searchkey-detail`，入参与 `campaignNetwork` 规则同上）；
 3. 需要调整目标/告警阈值时 `POST /api/v1/public/campaigns/:id` 写回 `goal` / `gap`。
 
 *原接口文档基于 2026-12-02 源码核对生成；第 5 节已于 2026-12-04 精简为指标名称及中文名称契约；第 1/2 节已于 2026-12-04 按真实同步数据实测并更新示例（事件值口径 `all_conversions`，事件键形 `action_name(action_aliasname)`，见第 2 节末实测记录）；第 6/7 节于 2026-12-04 新增（关键词/素材明细直查，列规格复用 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`）。日指标唯一来源为 `pt-ai-cause/lib/server/integrations/google-ads-sync.ts` 的 `GOOGLE_ADS_METRICS`（关键词/素材为同文件 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`），字段变更以源码为准。*

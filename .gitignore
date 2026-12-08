@@ -40,3 +40,6 @@ docker-compose.override.yml
 dist/
 data/
 !components/data/
+# Google Ads 数据发布包：只入库 .gz 压缩包（scripts/export-google-ads-sql.ts 产出的 .sql 体积大，
+# 搜索词包解压后 430 MB 超 GitHub 单文件 100 MB 上限）；需要明文时 gunzip -k 解压或重新导出
+doc/*.sql
