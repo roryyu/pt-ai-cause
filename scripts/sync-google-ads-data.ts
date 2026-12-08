@@ -8,7 +8,7 @@
  * 运行：npx tsx scripts/sync-google-ads-data.ts [--days N | --from YYYY-MM-DD --to YYYY-MM-DD]
  *   --days N       回补近 N 天（默认 1：仅昨日，按各账户时区；转化回传延迟可放大）
  *   --from / --to  回补绝对日期区间（含端点，YYYY-MM-DD，账户时区）；同时提供时优先于 --days
- *   --tables       只同步部分表（逗号分隔，缺省全部）：daily,event,keyword,asset,searchkey
+ *   --tables       只同步部分表（逗号分隔，缺省全部）：daily,event,keyword,asset,searchkey,tcpa
  *                  例：单独回补搜索词 --from 2026-10-01 --to 2026-12-07 --tables searchkey（省 API 配额）
  * 账户范围：数据源配置了经理账户（loginCustomerId）时自动枚举其下全部启用客户账号逐个同步
  * 前置：.env GOOGLE_APPLICATION_CREDENTIALS（ADC）+ 已注册 Google Ads 数据源默认账户

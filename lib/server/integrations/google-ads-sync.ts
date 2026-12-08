@@ -31,7 +31,9 @@
  *    两表均只落当日有展示的行（迁移 20261205100000_google_ads_keyword_asset_metrics）；
  *    最后拉搜索词（search_term_view：搜索词×触发关键词，criterion_id 对齐关键词表；
  *    campaign_search_term_view：PMax 搜索词 → data.google_ads_daily_searchkey_metrics，
- *    迁移 20261208100000_google_ads_searchkey_metrics）。options.tables 可只同步部分表（回补省配额）
+ *    迁移 20261208100000_google_ads_searchkey_metrics）；最后拉 Campaign 目标 CPA
+ *    （FROM campaign 的 metrics.average_target_cpa_micros → data.google_ads_daily_campaign_tcpa_metrics，
+ *    迁移 20261208110000_google_ads_campaign_tcpa_metrics）。options.tables 可只同步部分表（回补省配额）
  * 5. 挂载语义模型「Google Ads 投放日指标」（cause.semantic_models）
  * 6. 补录 Google Ads 口径指标定义（cause.metrics，ON CONFLICT 幂等）
  *
@@ -338,8 +340,46 @@ export const SEARCHKEY_COLUMNS: ReadonlyArray<SyncColumnSpec & { src: Partial<Re
 ];
 const SEARCHKEY_DIM_COUNT = 9;
 
+// ─── Campaign 目标 CPA（tCPA）日表列规格（与 prisma/migrations/20261208110000_google_ads_campaign_tcpa_metrics 同构） ──
+
+export const TCPA_TABLE = "data.google_ads_daily_campaign_tcpa_metrics";
+
+/**
+ * tCPA 日表（FROM campaign，v26 活体探针验证，2026-12-08）。
+ * 历史 tCPA 唯一可靠来源是 metrics.average_target_cpa_micros（按天、仅 Campaign 级，ad_group 级查询被 API 拒绝）：
+ * - 覆盖两种设置位置：campaign.target_cpa（TARGET_CPA 出价）与 campaign.maximize_conversions.target_cpa_micros
+ *   （尽可能提高转化次数 + 目标 CPA），无需按出价类型分别取字段
+ * - 当天改过目标时为当日流量加权平均（如 11-09 13:55 由 19 调到 19.5，当日 19.337）
+ * - 回溯深度与报表一致（实测可到 2025-04），而 campaign.*.target_cpa_micros 只是当前快照、
+ *   change_event 只保留 30 天，均不能用于历史回补
+ * 只落当日实际有 tCPA 的行（GAQL 过滤 average_target_cpa_micros > 0）：CPM/点击出价、
+ * 或只开「尽可能提高转化次数」未设目标的 Campaign 不入表。附当日花费/转化与实际 CPA 便于对比。
+ * bidding_strategy_type / campaign_status 为同步当时快照（非当日值）。
+ */
+export const TCPA_COLUMNS: ReadonlyArray<SyncColumnSpec & { field: string }> = [
+  { col: "stat_date", field: "segments.date", kind: "dim", type: SQL_DATE_PK },
+  { col: "customer_id", field: "customer.id", kind: "dim", type: SQL_TEXT_PK },
+  { col: "campaign_id", field: "campaign.id", kind: "dim", type: SQL_TEXT_PK },
+  { col: "currency_code", field: "customer.currency_code", kind: "text", type: SQL_TEXT },
+  { col: "campaign_name", field: "campaign.name", kind: "text", type: SQL_TEXT },
+  { col: "campaign_status", field: "campaign.status", kind: "text", type: SQL_TEXT },
+  { col: "advertising_channel_type", field: "campaign.advertising_channel_type", kind: "text", type: SQL_TEXT },
+  { col: "bidding_strategy_type", field: "campaign.bidding_strategy_type", kind: "text", type: SQL_TEXT },
+  { col: "average_target_cpa_micros", field: "metrics.average_target_cpa_micros", kind: "int", type: SQL_BIGINT },
+  { col: "average_target_cpa", field: "metrics.average_target_cpa_micros", kind: "micros", type: SQL_MONEY },
+  { col: "impressions", field: "metrics.impressions", kind: "int", type: SQL_BIGINT },
+  { col: "clicks", field: "metrics.clicks", kind: "int", type: SQL_BIGINT },
+  { col: "cost_micros", field: "metrics.cost_micros", kind: "int", type: SQL_BIGINT },
+  { col: "cost", field: "metrics.cost_micros", kind: "micros", type: SQL_MONEY },
+  { col: "conversions", field: "metrics.conversions", kind: "num", type: SQL_CONV },
+  { col: "conversions_value", field: "metrics.conversions_value", kind: "num", type: SQL_CONV },
+  { col: "all_conversions", field: "metrics.all_conversions", kind: "num", type: SQL_CONV },
+  { col: "cost_per_conversion", field: "metrics.cost_per_conversion", kind: "micros", type: SQL_MONEY },
+];
+const TCPA_DIM_COUNT = 3;
+
 /** 可选同步的表（默认全部；回补单表时用 tables 限定，节省 API 配额） */
-export const SYNC_TABLE_KEYS = ["daily", "event", "keyword", "asset", "searchkey"] as const;
+export const SYNC_TABLE_KEYS = ["daily", "event", "keyword", "asset", "searchkey", "tcpa"] as const;
 export type SyncTableKey = (typeof SYNC_TABLE_KEYS)[number];
 
 /** 语义模型指标定义（唯一来源：语义层挂载与 daily-metrics-google 直查接口共用，改口径只改这里） */
@@ -397,7 +437,7 @@ export interface GoogleAdsSyncOptions {
   from?: string;
   /** 绝对区间止（YYYY-MM-DD，含端点）；须与 from 同时提供 */
   to?: string;
-  /** 只同步这些表（缺省全部五张）；回补单表时限定，避免重拉其余表浪费 API 配额 */
+  /** 只同步这些表（缺省全部六张）；回补单表时限定，避免重拉其余表浪费 API 配额 */
   tables?: readonly SyncTableKey[];
   /** 进度日志回调（CLI / API 各自的输出通道） */
   onLog?: (message: string) => void;
@@ -418,6 +458,8 @@ export interface GoogleAdsSyncAccountResult {
   assetUpserted: number;
   /** 本账户本次搜索词表 upsert 行数（KEYWORD + PMAX 合计） */
   searchkeyUpserted: number;
+  /** 本账户本次 tCPA 日表 upsert 行数 */
+  tcpaUpserted: number;
   /** 本账户重试后仍失败的日期 */
   failedDays: string[];
 }
@@ -438,6 +480,8 @@ export interface GoogleAdsSyncResult {
   assetUpserted: number;
   /** 本次搜索词表 upsert 行数（各分块累加，两来源合计） */
   searchkeyUpserted: number;
+  /** 本次 tCPA 日表 upsert 行数（各分块累加） */
+  tcpaUpserted: number;
   /** 分块（账户×天）总数 */
   chunks: number;
   /** 重试后仍失败、已跳过的分块（customerId:date，可单独重跑） */
@@ -634,6 +678,22 @@ const SEARCHKEY_REQUIRED: Record<SearchkeySource, readonly string[]> = {
 /** 搜索词行 → 落库值（顺序 = SEARCHKEY_COLUMNS；必填主键维缺失返回 null 剔除） */
 export function searchkeyRowToValues(source: SearchkeySource, row: Record<string, unknown>): unknown[] | null {
   return sourcedRowToValues(SEARCHKEY_COLUMNS, source, row, SEARCHKEY_REQUIRED[source]);
+}
+
+/** tCPA 日表 GAQL 字段集（同源双列去重） */
+export const TCPA_SYNC_FIELDS = [...new Set(TCPA_COLUMNS.map((c) => c.field))];
+
+/** 单日 tCPA GAQL（仅当日实际有目标 CPA 的 Campaign） */
+export function buildTcpaQuery(date: string): string {
+  if (!ABS_DATE_RE.test(date)) throw new Error(`非法日期（需 YYYY-MM-DD）：${date}`);
+  return `SELECT ${TCPA_SYNC_FIELDS.join(", ")} FROM campaign WHERE segments.date = '${date}' AND metrics.average_target_cpa_micros > 0`;
+}
+
+/** tCPA 行 → 落库值（顺序 = TCPA_COLUMNS）；主键维缺失或无目标 CPA（≤0）返回 null 剔除 */
+export function tcpaRowToValues(row: Record<string, unknown>): unknown[] | null {
+  const values = TCPA_COLUMNS.map(({ field, kind }) => convertValue(fieldValue(row, field), kind));
+  if (!values.slice(0, TCPA_DIM_COUNT).every((v) => v !== "")) return null;
+  return Number(values[TCPA_COLUMNS.findIndex((c) => c.col === "average_target_cpa_micros")]) > 0 ? values : null;
 }
 
 /**
@@ -860,6 +920,13 @@ async function ensureSearchkeyTable(): Promise<void> {
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadsk_term ON ${SEARCHKEY_TABLE}(search_term)`);
 }
 
+/** 幂等建 tCPA 日表（DDL 由列规格生成，与迁移 20261208110000_google_ads_campaign_tcpa_metrics 同构） */
+async function ensureTcpaTable(): Promise<void> {
+  await prisma.$executeRawUnsafe(buildCreateTableSql(TCPA_TABLE, TCPA_COLUMNS, TCPA_DIM_COUNT));
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadtcpa_campaign ON ${TCPA_TABLE}(campaign_id)`);
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadtcpa_customer ON ${TCPA_TABLE}(customer_id)`);
+}
+
 /** 批量幂等 upsert（ON CONFLICT 主键维 DO UPDATE 全指标/属性）；返回受影响行数 */
 async function upsertBatch(table: string, cols: readonly string[], dimCount: number, valueRows: unknown[][]): Promise<number> {
   const colCount = cols.length;
@@ -942,14 +1009,17 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   await ensureKeywordAssetTables();
   log(`→ 确保 ${SEARCHKEY_TABLE} 表存在（搜索词 9 维主键）...`);
   await ensureSearchkeyTable();
+  log(`→ 确保 ${TCPA_TABLE} 表存在（日×账户×Campaign 3 维主键）...`);
+  await ensureTcpaTable();
   if (tables.size < SYNC_TABLE_KEYS.length) log(`→ 本次仅同步：${[...tables].join(", ")}`);
 
-  // ─── 4. 账户×天分块拉取 + upsert（日报 → 事件 → 关键词 → 素材 → 搜索词；单账户单日失败不阻断整批） ───
+  // ─── 4. 账户×天分块拉取 + upsert（日报 → 事件 → 关键词 → 素材 → 搜索词 → tCPA；单账户单日失败不阻断整批） ───
   let upserted = 0;
   let eventUpserted = 0;
   let keywordUpserted = 0;
   let assetUpserted = 0;
   let searchkeyUpserted = 0;
+  let tcpaUpserted = 0;
   let chunks = 0;
   const failedDays: string[] = [];
   const accountResults: GoogleAdsSyncAccountResult[] = [];
@@ -961,6 +1031,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     let accountKeywordUpserted = 0;
     let accountAssetUpserted = 0;
     let accountSearchkeyUpserted = 0;
+    let accountTcpaUpserted = 0;
     const accountFailed: string[] = [];
     log(`→ 账户 ${account.id}「${account.name}」回补 ${dates.length} 天（${dates[0]} … ${dates[dates.length - 1]}）...`);
     for (const date of dates) {
@@ -1030,6 +1101,16 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
           accountSearchkeyUpserted += sn;
           summary.push(`搜索词（${searchkeyCounts.join(" / ")}）upsert ${sn}`);
         }
+        if (want("tcpa")) {
+          // tCPA 日表 data.google_ads_daily_campaign_tcpa_metrics（当日实际有目标 CPA 的 Campaign）
+          const tcpaRows = await searchAll(auth, account.id, loginCustomerId, buildTcpaQuery(date));
+          const tcpaValues = tcpaRows.map(tcpaRowToValues).filter((v): v is unknown[] => v !== null);
+          const tn = tcpaValues.length ? await upsertBatch(TCPA_TABLE, TCPA_COLUMNS.map((c) => c.col), TCPA_DIM_COUNT, tcpaValues) : 0;
+          tcpaUpserted += tn;
+          accountTcpaUpserted += tn;
+          dayRows += tcpaValues.length;
+          summary.push(`tCPA ${tcpaValues.length} 行 upsert ${tn}`);
+        }
         if (dayRows === 0) {
           log(`   ${account.id}/${date}：无数据行（Google 省略无指标日），跳过`);
           continue;
@@ -1043,7 +1124,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
         log(`   ⚠️ ${account.id}/${date} 失败：${msg}`);
       }
     }
-    accountResults.push({ customerId: account.id, customerName: account.name, currencyCode: account.currencyCode, timeZone: account.timeZone, upserted: accountUpserted, eventUpserted: accountEventUpserted, keywordUpserted: accountKeywordUpserted, assetUpserted: accountAssetUpserted, searchkeyUpserted: accountSearchkeyUpserted, failedDays: accountFailed });
+    accountResults.push({ customerId: account.id, customerName: account.name, currencyCode: account.currencyCode, timeZone: account.timeZone, upserted: accountUpserted, eventUpserted: accountEventUpserted, keywordUpserted: accountKeywordUpserted, assetUpserted: accountAssetUpserted, searchkeyUpserted: accountSearchkeyUpserted, tcpaUpserted: accountTcpaUpserted, failedDays: accountFailed });
   }
 
   // ─── 5. 语义模型挂载（先删后插，幂等） ─────────────────────────────────────
@@ -1137,15 +1218,15 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   log(
     `✅ 同步完成：库内 ${totalsOut?.days ?? 0} 天 / ${totalsOut?.rows ?? 0} 行 / ${totalsOut?.campaigns ?? 0} 个 Campaign` +
     ` / 总点击 ${totalsOut?.clicks.toLocaleString() ?? 0} / 总花费 ${(totalsOut?.cost ?? 0).toFixed(2)}（账户币种）` +
-    ` / 总转化 ${totalsOut?.conversions.toFixed(1) ?? 0}（本次 ${accounts.length} 账户 ${chunks} 分块 upsert 日报 ${upserted} 行 / 事件 ${eventUpserted} 行 / 关键词 ${keywordUpserted} 行 / 素材 ${assetUpserted} 行 / 搜索词 ${searchkeyUpserted} 行，失败 ${failedDays.length} 块）`,
+    ` / 总转化 ${totalsOut?.conversions.toFixed(1) ?? 0}（本次 ${accounts.length} 账户 ${chunks} 分块 upsert 日报 ${upserted} 行 / 事件 ${eventUpserted} 行 / 关键词 ${keywordUpserted} 行 / 素材 ${assetUpserted} 行 / 搜索词 ${searchkeyUpserted} 行 / tCPA ${tcpaUpserted} 行，失败 ${failedDays.length} 块）`,
   );
   for (const warning of warnings) log(`⚠️ ${warning}`);
 
-  const skipped = upserted === 0 && eventUpserted === 0 && keywordUpserted === 0 && assetUpserted === 0 && searchkeyUpserted === 0 && failedDays.length === 0 ? "区间无数据（Google 省略无指标日）" : undefined;
+  const skipped = upserted === 0 && eventUpserted === 0 && keywordUpserted === 0 && assetUpserted === 0 && searchkeyUpserted === 0 && tcpaUpserted === 0 && failedDays.length === 0 ? "区间无数据（Google 省略无指标日）" : undefined;
   return {
     ok: failedDays.length < chunks,
     datePeriod, accounts: accountResults,
-    upserted, eventUpserted, keywordUpserted, assetUpserted, searchkeyUpserted, chunks, failedDays,
+    upserted, eventUpserted, keywordUpserted, assetUpserted, searchkeyUpserted, tcpaUpserted, chunks, failedDays,
     ...(skipped ? { skipped } : {}),
     warnings, totals: totalsOut,
   };

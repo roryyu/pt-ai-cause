@@ -21,6 +21,11 @@ import {
   SEARCHKEY_COLUMNS,
   SEARCHKEY_SOURCES,
   SEARCHKEY_TABLE,
+  TCPA_COLUMNS,
+  TCPA_SYNC_FIELDS,
+  TCPA_TABLE,
+  buildTcpaQuery,
+  tcpaRowToValues,
   assertUniqueKeys,
   buildSearchkeyQuery,
   searchkeyRowToValues,
@@ -456,6 +461,46 @@ describe("搜索词同步（search_term_view / campaign_search_term_view）", ()
   it("assertUniqueKeys：批内主键重复抛错（防 ON CONFLICT 同批二次命中）", () => {
     expect(() => assertUniqueKeys([["a", 1, "x"], ["a", 2, "x"]], 2, "t")).not.toThrow();
     expect(() => assertUniqueKeys([["a", 1, "x"], ["a", 1, "y"]], 2, "t")).toThrow(/主键重复/);
+  });
+});
+
+describe("Campaign tCPA 同步（metrics.average_target_cpa_micros）", () => {
+  it("列规格与迁移 20261208110000 逐列一致；主键与日报表相同 3 维", () => {
+    const expected = [...TCPA_COLUMNS.map((c) => [c.col, c.type] as [string, string]), ["synced_at", "TIMESTAMPTZ NOT NULL DEFAULT now()"] as [string, string]];
+    expect(migrationColumns(TCPA_TABLE, "20261208110000_google_ads_campaign_tcpa_metrics")).toEqual(expected);
+    expect(buildCreateTableSql(TCPA_TABLE, TCPA_COLUMNS, 3)).toContain("PRIMARY KEY (stat_date, customer_id, campaign_id)");
+  });
+
+  it("单日 GAQL：FROM campaign，只取当日有目标 CPA 的行；同源双列去重", () => {
+    expect(buildTcpaQuery("2026-11-09")).toMatch(/FROM campaign WHERE segments\.date = '2026-11-09' AND metrics\.average_target_cpa_micros > 0$/);
+    expect(() => buildTcpaQuery("2026-11-09' OR '1'='1")).toThrow();
+    expect(new Set(TCPA_SYNC_FIELDS).size).toBe(TCPA_SYNC_FIELDS.length);
+    expect(TCPA_SYNC_FIELDS).toContain("metrics.average_target_cpa_micros");
+  });
+
+  const pick = (values: unknown[], col: string) => values[TCPA_COLUMNS.findIndex((c) => c.col === col)];
+  // 实测 11-09 XC_Search_Product：13:55 目标由 19 调至 19.5，当日加权平均 19.337337
+  const row = {
+    customer: { id: "9418580384", currencyCode: "USD" },
+    campaign: { id: "23892143177", name: "XC_Search_Product", status: "PAUSED", advertisingChannelType: "SEARCH", biddingStrategyType: "MAXIMIZE_CONVERSIONS" },
+    metrics: { averageTargetCpaMicros: "19337337", impressions: "24400", clicks: "2282", costMicros: "1361414954", conversions: 59.31926, conversionsValue: 0, allConversions: 369.432602, costPerConversion: 22950639.53933343 },
+    segments: { date: "2026-11-09" },
+  };
+
+  it("行转换：目标 CPA 双列（micros 原值 + 币种单位），附实际 CPA", () => {
+    const v = tcpaRowToValues(row)!;
+    expect(v.slice(0, 3)).toEqual(["2026-11-09", "9418580384", "23892143177"]);
+    expect(pick(v, "bidding_strategy_type")).toBe("MAXIMIZE_CONVERSIONS");
+    expect(pick(v, "average_target_cpa_micros")).toBe(19337337);
+    expect(pick(v, "average_target_cpa")).toBeCloseTo(19.337337, 9);
+    expect(pick(v, "cost")).toBeCloseTo(1361.414954, 9);
+    expect(pick(v, "cost_per_conversion")).toBeCloseTo(22.95063954, 6);
+  });
+
+  it("无目标 CPA（0/缺失）或主键缺失的行剔除", () => {
+    expect(tcpaRowToValues({ ...row, metrics: { ...row.metrics, averageTargetCpaMicros: "0" } })).toBeNull();
+    expect(tcpaRowToValues({ ...row, metrics: { impressions: "1" } })).toBeNull();
+    expect(tcpaRowToValues({ ...row, campaign: { ...row.campaign, id: "" } })).toBeNull();
   });
 });
 

@@ -1,6 +1,6 @@
 # 接口文档：Google Ads 日指标直查 & Public Campaign 读写
 
-覆盖八个机对机（无鉴权）接口：
+覆盖九个机对机（无鉴权）接口：
 
 | # | 服务 | 方法与路径 | 用途 |
 | --- | --- | --- | --- |
@@ -12,8 +12,9 @@
 | 6 | pt-ai-cause | `POST /api/v1/daily-metrics-google-keyword-detail` | Google Ads **关键词**日指标明细直查（逐日逐账户逐计划逐广告组逐关键词，不聚合） |
 | 7 | pt-ai-cause | `POST /api/v1/daily-metrics-google-asset-detail` | Google Ads **素材**日指标明细直查（逐日逐账户逐计划逐来源逐素材逐素材位，不聚合） |
 | 8 | pt-ai-cause | `POST /api/v1/daily-metrics-google-searchkey-detail` | Google Ads **搜索词**日指标明细直查（逐日逐计划逐关键词逐搜索词，不聚合；可与接口 6 按关键词主键对齐） |
+| 9 | pt-ai-cause | `POST /api/v1/daily-metrics-google-tcpa-detail` | Google Ads **Campaign 目标 CPA（tCPA）**日明细直查（逐日逐计划的当日平均目标 CPA + 实际 CPA，不聚合；可与接口 2 按主键对齐） |
 
-> ⚠️ 八个接口均**不做会话鉴权**。decision 的两个 public 接口刻意不按工作区过滤，跨租户暴露/可写 `decision.campaigns`，仅用于受信任的外部集成；如需收敛，请在部署层（网关 / IP 白名单）限制访问。
+> ⚠️ 九个接口均**不做会话鉴权**。decision 的两个 public 接口刻意不按工作区过滤，跨租户暴露/可写 `decision.campaigns`，仅用于受信任的外部集成；如需收敛，请在部署层（网关 / IP 白名单）限制访问。
 
 ## 通用响应信封
 
@@ -935,10 +936,125 @@ curl -X POST 'http://localhost:3100/api/v1/daily-metrics-google-info' \
 
 ---
 
+## 9. POST /api/v1/daily-metrics-google-tcpa-detail（pt-ai-cause）
+
+源码：`pt-ai-cause/app/api/v1/daily-metrics-google-tcpa-detail/route.ts`
+
+读 `data.google_ads_daily_campaign_tcpa_metrics`，**不聚合**：按源表主键（`stat_date × customer_id × campaign_id`）逐行返回从 `from` 起每个 Campaign 每天的**目标 CPA（tCPA）**。列规格复用同步模块 `TCPA_COLUMNS`（唯一来源，与建表迁移同构）：维度列转 camelCase 键，int/micros/num 列按**原列名（snake_case）**`::float8` 原值直出。**无动态事件列**。
+
+**tCPA 口径**：
+- tCPA 是 **Campaign 级**设置。Google Ads 有两个设置位置：出价策略 `TARGET_CPA`，以及「尽可能提高转化次数」+ 目标 CPA（`biddingStrategyType = MAXIMIZE_CONVERSIONS`，Search / PMax 常用）。本接口两种都覆盖，统一在 `average_target_cpa` 一列；
+- `average_target_cpa` 是**当日平均目标 CPA**（账户币种），来自 Google 的 `metrics.average_target_cpa_micros`。当天改过目标时为流量加权平均（例：`XC_Search_Product` 11-09 13:55 由 19 调到 19.5，当日 19.337337，前后日为 19 / 19.5）；
+- **只有当日实际设了 tCPA 的行**：CPM / 点击出价、或只开「尽可能提高转化次数」未设目标的 Campaign 不返回（不补零行）。查不到某天 = 那天没有 tCPA；
+- 不含 ad group 级覆盖值（极少使用，且 Google 不提供历史值）；
+- `campaignStatus` / `biddingStrategyType` 为**同步当时的快照**，不是当日值。
+
+**与接口 2 的关系**：主键相同，可与 `daily-metrics-google-detail` 的行按 `statDate + customerId + campaignId` 一一对齐（花费等指标两边一致）。本接口行内已带当日 `cost` / `conversions` / `cost_per_conversion`（实际 CPA），对比目标不必再关联。区间实际 CPA 请用 `Σcost / Σconversions`，不要对 `cost_per_conversion` 求平均。
+
+明细口径：
+- 窗口上限 **366 天**；每个 Campaign 每天至多一行，返回行数上限 **20000**（50 个 Campaign × 366 天以内正常不会触达），超限时 `truncated: true`（按 stat_date、campaign_id 升序截断）；
+- `to` 可省略，默认**今天（UTC）**。
+
+### 请求体（application/json）
+
+与接口 2/6/7 完全一致：
+
+| 字段 | 类型 | 必填 | 约束 |
+| --- | --- | --- | --- |
+| `campaigns` | array | 是 | 1–50 个元素；每个元素 `name`（计划名）与 `externalId`（Google Campaign ID）至少提供一个 |
+| `from` | string | 是 | `YYYY-MM-DD`，且不晚于 `to` |
+| `to` | string | 否 | `YYYY-MM-DD`，缺省为今天（UTC）；`to - from ≤ 366` 天 |
+
+```json
+{
+  "campaigns": [{ "externalId": "23892143177" }],
+  "from": "2026-11-08",
+  "to": "2026-11-10"
+}
+```
+
+### 成功响应 `data`
+
+`{ rows, truncated, window }`，`window` 同接口 2。每行 **9 个维度键 + 10 个数值列**。以下为本地真实同步数据实测行（2026-11-09，当天改过目标）：
+
+```json
+{
+  "rows": [
+    {
+      "statDate": "2026-11-09",
+      "campaignNetwork": "23892143177",
+      "customerId": "9418580384",
+      "campaignId": "23892143177",
+      "currencyCode": "USD",
+      "campaignName": "XC_Search_Product",
+      "campaignStatus": "PAUSED",
+      "advertisingChannelType": "SEARCH",
+      "biddingStrategyType": "MAXIMIZE_CONVERSIONS",
+      "average_target_cpa_micros": 19337337,
+      "average_target_cpa": 19.337337,
+      "impressions": 24400,
+      "clicks": 2282,
+      "cost_micros": 1361414954,
+      "cost": 1361.414954,
+      "conversions": 59.3193,
+      "conversions_value": 0,
+      "all_conversions": 369.4326,
+      "cost_per_conversion": 22.95064
+    }
+  ],
+  "truncated": false,
+  "window": { "from": "2026-11-08", "to": "2026-11-10" }
+}
+```
+
+行结构（维度键，camelCase）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `statDate` | string | 统计日期 `YYYY-MM-DD`（按各账户时区） |
+| `customerId` | string | Google Ads 客户账户 ID |
+| `campaignId` / `campaignName` | string | Google Campaign ID / 计划名称（源表原值） |
+| `campaignNetwork` | string | 匹配键：计划名命中入参 `name` 时回**计划名**，否则回 **campaign_id**（与接口 1/2 同规则） |
+| `currencyCode` | string | 账户结算币种（金额列以此为准） |
+| `campaignStatus` | string | `ENABLED` / `PAUSED` 等（同步时快照） |
+| `advertisingChannelType` | string | `SEARCH` / `PERFORMANCE_MAX` / `DEMAND_GEN` / `MULTI_CHANNEL`（App）等 |
+| `biddingStrategyType` | string | `TARGET_CPA` / `MAXIMIZE_CONVERSIONS`（同步时快照） |
+
+数值列（snake_case，number，原值直出，无值为 `null`）：
+
+| 列名 | 说明 |
+| --- | --- |
+| `average_target_cpa` / `average_target_cpa_micros` | **当日平均目标 CPA**（账户币种）/ 微单位原值 |
+| `impressions` / `clicks` / `cost_micros` / `cost` | 展示 / 点击 / 花费微单位 / 花费（账户币种） |
+| `conversions` / `conversions_value` | 转化数 / 转化价值（Google 归因口径，可含小数，回传有延迟） |
+| `all_conversions` | 全部转化数 |
+| `cost_per_conversion` | 当日实际 CPA = cost / conversions（无转化时为 0） |
+
+### 错误
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 400 | `INVALID_REQUEST` | campaigns 为空/超 50、name 与 externalId 均缺失、日期格式错误、from > to、窗口 > 366 天、JSON 解析失败 |
+| 500 | `INTERNAL_ERROR` | 数据库异常等 |
+
+### 实测记录（2026-12-08，本地真实同步数据，直接调用路由）
+
+| 请求 | 行数 | 结果 | 耗时 |
+| --- | --- | --- | --- |
+| `externalId: 23892143177`，11-08 ~ 11-10 | 3 | 目标 19 / **19.337337** / 19.5，与 Google Ads 变更记录（11-09 13:55 由 19 调到 19.5）一致 | 71 ms |
+| `name: XC_Pmax_KV3` + `name: XC_Pmax_KV4`，11 月 | 59 | `campaignNetwork` 回计划名 | 4 ms |
+| 全部 14 个有 tCPA 的 Campaign，10-01 ~ 12-07 | 645 | 与表内总行数一致 | 12 ms |
+| `name: XC-PMAX-Xmas`（只开尽可能提高转化次数、未设目标），12-01 ~ 12-07 | 0 | 符合「只返回有 tCPA 的行」 | 2 ms |
+| from 晚于 to | — | 400 `INVALID_REQUEST`（`from 不能晚于 to`） | — |
+
+单测：`tests/daily-metrics-google-tcpa-detail-api.test.ts`（行契约 / SQL 形态 / 截断 / 入参校验，4 例）。
+
+---
+
 ## 典型对接流程（decision ← cause）
 
 1. `GET /api/v1/public/campaigns` 拉取全量 Campaign，取 `name` / `externalCampaignId`；
-2. 组装 `campaigns: [{ name } 或 { externalId }]` 调 `POST /api/v1/daily-metrics-google` 查聚合日指标，或调 `POST /api/v1/daily-metrics-google-detail` 查逐账户逐计划每日明细（两者响应行键 `campaignNetwork` 均按名/外部键回匹配；明细接口 `to` 可省略，默认查到今天）；需要关键词/素材/搜索词粒度时调接口 6/7/8（`daily-metrics-google-keyword-detail` / `daily-metrics-google-asset-detail` / `daily-metrics-google-searchkey-detail`，入参与 `campaignNetwork` 规则同上）；
+2. 组装 `campaigns: [{ name } 或 { externalId }]` 调 `POST /api/v1/daily-metrics-google` 查聚合日指标，或调 `POST /api/v1/daily-metrics-google-detail` 查逐账户逐计划每日明细（两者响应行键 `campaignNetwork` 均按名/外部键回匹配；明细接口 `to` 可省略，默认查到今天）；需要关键词/素材/搜索词粒度时调接口 6/7/8（`daily-metrics-google-keyword-detail` / `daily-metrics-google-asset-detail` / `daily-metrics-google-searchkey-detail`），需要每日目标 CPA（tCPA）时调接口 9（`daily-metrics-google-tcpa-detail`），入参与 `campaignNetwork` 规则同上；
 3. 需要调整目标/告警阈值时 `POST /api/v1/public/campaigns/:id` 写回 `goal` / `gap`。
 
-*原接口文档基于 2026-12-02 源码核对生成；第 5 节已于 2026-12-04 精简为指标名称及中文名称契约；第 1/2 节已于 2026-12-04 按真实同步数据实测并更新示例（事件值口径 `all_conversions`，事件键形 `action_name(action_aliasname)`，见第 2 节末实测记录）；第 6/7 节于 2026-12-04 新增（关键词/素材明细直查，列规格复用 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`）。日指标唯一来源为 `pt-ai-cause/lib/server/integrations/google-ads-sync.ts` 的 `GOOGLE_ADS_METRICS`（关键词/素材为同文件 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`），字段变更以源码为准。*
+*原接口文档基于 2026-12-02 源码核对生成；第 5 节已于 2026-12-04 精简为指标名称及中文名称契约；第 1/2 节已于 2026-12-04 按真实同步数据实测并更新示例（事件值口径 `all_conversions`，事件键形 `action_name(action_aliasname)`，见第 2 节末实测记录）；第 6/7 节于 2026-12-04 新增（关键词/素材明细直查，列规格复用 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`）；第 9 节于 2026-12-08 新增（Campaign tCPA 明细直查，列规格复用 `TCPA_COLUMNS`）。日指标唯一来源为 `pt-ai-cause/lib/server/integrations/google-ads-sync.ts` 的 `GOOGLE_ADS_METRICS`（关键词/素材为同文件 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`），字段变更以源码为准。*

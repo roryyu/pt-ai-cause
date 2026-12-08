@@ -2,8 +2,8 @@
  * Google Ads 数据表导出为线上发布 SQL（幂等 upsert 包）
  *
  * 前置：本地已跑 scripts/sync-google-ads-data.ts 回补目标区间（各表均为最新数据）。
- * 运行：npx tsx scripts/export-google-ads-sql.ts --from 2026-10-01 --to 2026-12-04 [--tables daily,event,keyword,asset,searchkey] [--out 路径]
- *   --tables  导出哪些表（逗号分隔，缺省全部五张）：daily=日报表 / event=事件表 / keyword=关键词表 / asset=素材表 / searchkey=搜索词表
+ * 运行：npx tsx scripts/export-google-ads-sql.ts --from 2026-10-01 --to 2026-12-04 [--tables daily,event,keyword,asset,searchkey,tcpa] [--out 路径]
+ *   --tables  导出哪些表（逗号分隔，缺省全部六张）：daily=日报表 / event=事件表 / keyword=关键词表 / asset=素材表 / searchkey=搜索词表 / tcpa=Campaign 目标 CPA 日表
  *
  * 产物结构（单文件，psql 直接执行）：
  * 1. DDL：按序内嵌 prisma/migrations 的全部 google_ads 迁移（全部 IF NOT EXISTS / IF EXISTS，
@@ -48,6 +48,7 @@ const ALL_TABLES = [
   { key: "keyword", table: "data.google_ads_daily_keyword_metrics", pk: ["stat_date", "customer_id", "campaign_id", "ad_group_id", "criterion_id"] },
   { key: "asset", table: "data.google_ads_daily_asset_metrics", pk: ["stat_date", "customer_id", "campaign_id", "source", "ad_group_id", "asset_group_id", "ad_id", "asset_id", "field_type"] },
   { key: "searchkey", table: "data.google_ads_daily_searchkey_metrics", pk: ["stat_date", "customer_id", "campaign_id", "source", "ad_group_id", "criterion_id", "search_term", "search_term_match_type", "search_term_match_source"] },
+  { key: "tcpa", table: "data.google_ads_daily_campaign_tcpa_metrics", pk: ["stat_date", "customer_id", "campaign_id"] },
 ] as const;
 const tableKeys = (argOf("--tables") ?? ALL_TABLES.map((t) => t.key).join(",")).split(",").map((k) => k.trim()).filter(Boolean);
 const unknownKeys = tableKeys.filter((k) => !ALL_TABLES.some((t) => t.key === k));
@@ -63,6 +64,7 @@ const MIGRATIONS = [
   "20261204100000_google_ads_daily_event_metrics",
   "20261205100000_google_ads_keyword_asset_metrics",
   "20261208100000_google_ads_searchkey_metrics",
+  "20261208110000_google_ads_campaign_tcpa_metrics",
 ];
 
 const BATCH = 200;
