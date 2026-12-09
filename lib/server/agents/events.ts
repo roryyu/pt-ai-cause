@@ -95,7 +95,12 @@ export interface AgentRunContext {
   /** 步骤计数器 */
   stepCounter: number;
   startedAt: number;
+  /** 查询结果注册为表格（进入 dataFindings、可被结构化抽取）的行数上限：Web 默认 60 防刷屏，MCP 放宽 */
+  tableRowLimit: number;
 }
+
+/** 查询结果注册为表格的默认行数上限（Web 端展示口径） */
+export const DEFAULT_TABLE_ROW_LIMIT = 60;
 
 export function createRunContext(params: {
   questionId: string;
@@ -103,6 +108,7 @@ export function createRunContext(params: {
   apiMode?: ApiQueryMode;
   history?: Array<{ role: "user" | "assistant"; content: string }>;
   sink: EventSink;
+  tableRowLimit?: number;
 }): AgentRunContext {
   return {
     questionId: params.questionId,
@@ -117,6 +123,7 @@ export function createRunContext(params: {
     critique: null,
     stepCounter: 0,
     startedAt: Date.now(),
+    tableRowLimit: params.tableRowLimit ?? DEFAULT_TABLE_ROW_LIMIT,
   };
 }
 

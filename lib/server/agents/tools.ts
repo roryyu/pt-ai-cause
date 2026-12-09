@@ -169,8 +169,8 @@ export function createRunOperatorTool(ctx: AgentRunContext, description?: string
           });
         }
         if (result.sql) ctx.dataFindings.sql.push(result.sql);
-        // 结果非空且 ≤ 60 行才注册为表格（空结果不下发，避免前端渲染「暂无数据」空卡）
-        if (result.rows.length > 0 && result.rows.length <= 60) {
+        // 结果非空且不超过 ctx.tableRowLimit 行才注册为表格（空结果不下发，避免前端渲染「暂无数据」空卡）
+        if (result.rows.length > 0 && result.rows.length <= ctx.tableRowLimit) {
           const table: TablePayload = {
             title: `算子结果 · ${input.operatorId}`,
             columns: result.columns,
@@ -258,8 +258,8 @@ export function createSqlQueryTool(ctx: AgentRunContext) {
           schema: "data",
         });
         ctx.dataFindings.sql.push(input.sql);
-        // 结果非空且 ≤ 60 行才注册为表格（空结果不下发，避免前端渲染「暂无数据」空卡）
-        if (result.rows.length > 0 && result.rows.length <= 60) {
+        // 结果非空且不超过 ctx.tableRowLimit 行才注册为表格（空结果不下发，避免前端渲染「暂无数据」空卡）
+        if (result.rows.length > 0 && result.rows.length <= ctx.tableRowLimit) {
           const table: TablePayload = {
             title: "查询结果",
             columns: result.columns,

@@ -53,7 +53,7 @@ dsh 主 agent ── run_cause_task ──> dsh-cause 插件 ── 启动子 ag
 
 ### ask
 
-入参：`question`（必填，1～2000 字）、`parentQuestionId`（追问：上一轮 questionId）、`dataSourceIds`、`workspaceId`。
+入参：`question`（必填，1～2000 字）、`parentQuestionId`（追问：上一轮 questionId）、`dataSourceIds`、`workspaceId`；可选 `includeDailyChart`、`includeTables`、`responseSchema`、`googleAdsReport`、`googleAdsDetail`（见下）。
 
 返回：
 
@@ -70,6 +70,20 @@ dsh 主 agent ── run_cause_task ──> dsh-cause 插件 ── 启动子 ag
 ```
 
 图表和表格全量数据落库。默认只返回图表及表格数量。数据分析调用可传 `includeDailyChart: true`，复用本次生成的日期折线图或柱状图，从相同查询表格核对每个数值后返回 `dailyChart`。只投影一张图、最多 31 个日期和两个序列。不支持的计量格式或无法核对的图表省略，正文照常返回。这一步不发起新查询或模型调用。
+
+自然语言问答与 /ask 页面共用同一 supervisor，可分析 Google Ads 全部 6 张本地同步表：日报 `google_ads_daily_metrics`、转化事件 `google_ads_daily_event_metrics`、关键词 `google_ads_daily_keyword_metrics`、素材 `google_ads_daily_asset_metrics`、搜索词 `google_ads_daily_searchkey_metrics`（须带日期、聚合、LIMIT ≤ 300）、tCPA `google_ads_daily_campaign_tcpa_metrics`。MCP 调用把查询结果登记为表格的行数上限从页面的 60 放宽到 300；传 `includeTables: true` 时随结果返回原始查询表格 `tables`（`{title, columns, rows, note}[]`），也供 `responseSchema` 抽取使用。
+
+#### Google Ads 明细直查（googleAdsDetail）
+
+需要逐行取全量明细时传 `googleAdsDetail: {table, startDate, endDate, customerId?, campaignIds?, limit?, offset?}`，不经 LLM、直接读本地同步表。`question` 仍必填，只用于记录。
+
+- `table`：`daily` / `event` / `keyword` / `asset` / `searchkey` / `tcpa`。
+- 日期 `YYYY-MM-DD`，首尾包含，最多 366 天；`searchkey` 最多 31 天。`customerId` 为 10 位数字，`campaignIds` 最多 50 个。
+- 按表主键排序分页：`limit` 缺省 500、上限 2000；返回 `nextOffset`，非 null 时带上它再调，直到为 null 即取完。
+- 返回 `googleAdsDetail`：`status`（`complete` / `incomplete` 区间超出已同步日期 / `empty`）、`coverage`、`columns`（物理表除 `synced_at` 外全部列，数值为原值）、`rows`、`totalRows`、`offset`、`returnedRows`、`nextOffset`、`notes`（币种与表特有口径）。
+- 不能与 `googleAdsReport`、`responseSchema`、`dataSourceIds`、`workspaceId`、`parentQuestionId` 同用。问答记录照常落库，答案只存摘要与分页信息，不重复存明细行。
+
+实现：`lib/server/integrations/google-ads-detail-scope.ts`（入参 zod，纯）、`lib/server/integrations/google-ads-detail.ts`（读取器）。
 
 #### Google Ads 明确日期报表
 
@@ -138,7 +152,8 @@ CAUSE_MCP_TOKEN=<与 CAUSE_MCP_API_KEY 同值>
 | `mcp/call-log.ts` | 调用日志包装器（工具名/输入/输出/成败落 `mcp_call_logs`，故障不阻断业务） |
 | `mcp/app.ts` | McpServer 装配（与传输解耦，可 InMemoryTransport 直连测试） |
 | `mcp/server.ts` | streamable-http 入口（node:http，无状态） |
-| `tests/mcp-service.test.ts` | 16 个单测：env/鉴权/落库口径/协议装配（不连 DB、模型、网络） |
+| `tests/mcp-service.test.ts` | env/鉴权/落库口径/协议装配/Google Ads 明细直查（不连 DB、模型、网络） |
+| `tests/google-ads-detail.test.ts` | 明细直查入参校验、排序主键与迁移一致、分页与完整性口径 |
 | `tests/mcp-call-log.test.ts` | 调用日志单测：成功/失败回写与日志故障不阻断业务 |
 
 ```bash

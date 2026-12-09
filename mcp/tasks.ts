@@ -2,6 +2,8 @@ import { dailyChart } from "./daily-chart";
 import { resolveDataSource } from "@/lib/server/connectors/datasources";
 import type { GoogleAdsReportScope } from "@/lib/server/connectors/google-ads";
 import { readGoogleAdsLocalReport } from "@/lib/server/integrations/google-ads-report";
+import { readGoogleAdsDetail } from "@/lib/server/integrations/google-ads-detail";
+import type { GoogleAdsDetailScope } from "@/lib/server/integrations/google-ads-detail-scope";
 import { prisma } from "@/lib/db";
 import { newId } from "@/lib/server/ids";
 import { runAgentWorkflow } from "@/lib/server/agents/supervisor";
@@ -54,6 +56,37 @@ async function ensureUser(actor: McpActor): Promise<void> {
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+/** MCP 自然语言问答：查询结果注册为表格的行数上限（Web 端 60；放宽到大表 SQL LIMIT 上限 300，供 includeTables / 结构化抽取取明细） */
+export const MCP_TABLE_ROW_LIMIT = 300;
+
+/** Google Ads 明细直查：不经 LLM，按页返回本地同步表原始行；答案落库只存摘要与分页信息（明细行不重复落库） */
+async function finishGoogleAdsDetailAsk(scope: GoogleAdsDetailScope, questionId: string): Promise<AskTaskResult> {
+  const start = Date.now();
+  const detail = await readGoogleAdsDetail(scope);
+  const window = `${scope.startDate} 至 ${scope.endDate}`;
+  const page = detail.returnedRows
+    ? `本页第 ${detail.offset + 1}～${detail.offset + detail.returnedRows} 行`
+    : "本页无数据";
+  const more = detail.nextOffset === null ? "已取完" : `未取完，续页传 offset=${detail.nextOffset}`;
+  const answer = detail.status === "empty"
+    ? `${window}，${detail.modelName}（${detail.tableRef}）无明细数据。`
+    : `${window}，${detail.modelName}（${detail.tableRef}）共 ${detail.totalRows} 行明细，${page}，${more}。`
+      + (detail.status === "incomplete" && detail.coverage ? `注意：请求区间超出已同步日期 ${detail.coverage.from} ~ ${detail.coverage.to}，仅含已同步部分（T+1）。` : "");
+  const elapsedMs = Date.now() - start;
+  // 落库摘要：去掉明细行（调用方已随返回拿到，不重复存）
+  const summary = { ...detail, rows: undefined };
+  await prisma.question.update({
+    where: { id: questionId },
+    data: { status: "completed", answer: JSON.parse(JSON.stringify({
+      content: answer, route: "data_analysis", googleAdsDetail: summary, elapsedMs,
+    })) },
+  });
+  return {
+    questionId, status: "completed", route: "data_analysis", answer, googleAdsDetail: detail,
+    chartCount: 0, tableCount: 0, citations: [], critique: null, elapsedMs, structured: null,
+  };
+}
+
 async function finishGoogleAdsAsk(scope: GoogleAdsReportScope, questionId: string, includeDailyChart?: boolean, reportSourceId?: string): Promise<AskTaskResult> {
   const start = Date.now();
   const source = reportSourceId ? await resolveDataSource(reportSourceId) : null;
@@ -100,11 +133,13 @@ async function finishGoogleAdsAsk(scope: GoogleAdsReportScope, questionId: strin
  */
 export async function runAskTask(input: AskTaskInput, actor: McpActor, sink?: (event: AgentEvent) => void, reportSourceId?: string): Promise<AskTaskResult> {
   const scope = input.googleAdsReport;
-  if (scope && (input.responseSchema || input.dataSourceIds || input.parentQuestionId || input.workspaceId)) {
-    throw new Error("Google Ads 明确日期报表使用服务端数据源，不能与 responseSchema、数据源、工作区或追问同用");
+  const detailScope = input.googleAdsDetail;
+  if (scope && detailScope) throw new Error("googleAdsReport 与 googleAdsDetail 不能同用");
+  if ((scope || detailScope) && (input.responseSchema || input.dataSourceIds || input.parentQuestionId || input.workspaceId)) {
+    throw new Error("Google Ads 明确日期报表 / 明细直查使用服务端本地表，不能与 responseSchema、数据源、工作区或追问同用");
   }
   await ensureUser(actor);
-  const { history, prevSummary } = await buildConversationContext(scope ? undefined : input.parentQuestionId);
+  const { history, prevSummary } = await buildConversationContext(scope || detailScope ? undefined : input.parentQuestionId);
   const questionId = newId("question");
 
   await prisma.question.create({
@@ -120,6 +155,7 @@ export async function runAskTask(input: AskTaskInput, actor: McpActor, sink?: (e
         ...(input.parentQuestionId ? { parentQuestionId: input.parentQuestionId } : {}),
         ...(input.responseSchema ? { responseSchema: input.responseSchema } : {}),
         ...(input.googleAdsReport ? { googleAdsReport: input.googleAdsReport } : {}),
+        ...(detailScope ? { googleAdsDetail: detailScope } : {}),
       },
       status: "analyzing",
     },
@@ -127,6 +163,7 @@ export async function runAskTask(input: AskTaskInput, actor: McpActor, sink?: (e
 
   try {
     if (scope) return await finishGoogleAdsAsk(scope, questionId, input.includeDailyChart, reportSourceId);
+    if (detailScope) return await finishGoogleAdsDetailAsk(detailScope, questionId);
     const result = await runAgentWorkflow({
       questionId,
       question: input.question,
@@ -134,6 +171,7 @@ export async function runAskTask(input: AskTaskInput, actor: McpActor, sink?: (e
       sink: composeSink(sink),
       responseSchema: input.responseSchema,
       bufferOutput: true,
+      tableRowLimit: MCP_TABLE_ROW_LIMIT,
     });
     const contextSummary = await compressConversationContext(prevSummary, input.question, result.finalAnswer);
 
@@ -166,6 +204,7 @@ export async function runAskTask(input: AskTaskInput, actor: McpActor, sink?: (e
         ? { dailyChart: dailyChart(result.dataFindings.charts, result.dataFindings.tables) }
         : {}),
       tableCount: result.dataFindings.tables.length,
+      ...(input.includeTables ? { tables: result.dataFindings.tables } : {}),
       citations: result.researchFindings.citations,
       critique: result.critique ? { score: result.critique.score, passed: result.critique.passed } : null,
       elapsedMs: result.elapsedMs,

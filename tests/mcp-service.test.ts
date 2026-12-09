@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   runDeepResearch: vi.fn(),
   chatCompletion: vi.fn(),
   readGoogleAdsLocalReport: vi.fn(),
+  readGoogleAdsDetail: vi.fn(),
   resolveDataSource: vi.fn(),
   loadGraph: vi.fn(),
   queryGraph: vi.fn(),
@@ -31,6 +32,7 @@ vi.mock("@/lib/server/agents/deep-research", () => ({ runDeepResearch: mocks.run
 vi.mock("@/lib/server/model-gateway", () => ({ chatCompletion: mocks.chatCompletion }));
 vi.mock("@/lib/server/connectors/datasources", () => ({ resolveDataSource: mocks.resolveDataSource }));
 vi.mock("@/lib/server/integrations/google-ads-report", () => ({ readGoogleAdsLocalReport: mocks.readGoogleAdsLocalReport }));
+vi.mock("@/lib/server/integrations/google-ads-detail", () => ({ readGoogleAdsDetail: mocks.readGoogleAdsDetail }));
 vi.mock("@/lib/server/research-graph/store", () => ({ loadGraph: mocks.loadGraph }));
 vi.mock("@/lib/server/research-graph/query", () => ({ queryGraph: mocks.queryGraph }));
 
@@ -280,6 +282,9 @@ describe("MCP 协议装配 createCauseMcpServer", () => {
     expect(ask?.inputSchema.required).not.toContain("googleAdsReport");
     expect(ask?.inputSchema.properties).toHaveProperty("responseSchema");
     expect(ask?.inputSchema.properties).toHaveProperty("googleAdsReport");
+    expect(ask?.inputSchema.properties).toHaveProperty("googleAdsDetail");
+    expect(ask?.inputSchema.properties).toHaveProperty("includeTables");
+    expect(ask?.description).toContain("googleAdsDetail");
     const research = tools.find((t) => t.name === "deep_research");
     expect(research?.inputSchema.properties).not.toHaveProperty("googleAdsReport");
     expect(research?.description).not.toContain("googleAdsReport");
@@ -307,6 +312,18 @@ describe("MCP 协议装配 createCauseMcpServer", () => {
     const body = JSON.parse((result.content as Array<{ text: string }>)[0]!.text) as { code: string; message: string };
     expect(body.code).toBe("ASK_FAILED");
     expect(body.message).toContain("模型网关不可达");
+  });
+
+  it("googleAdsDetail 入参透传；searchkey 超 31 天窗口被协议层拒绝", async () => {
+    const { client, received } = await connect({});
+    const detail = { table: "tcpa", startDate: "2026-12-01", endDate: "2026-12-07" };
+    await client.callTool({ name: "ask", arguments: { question: "tCPA 明细", googleAdsDetail: detail } });
+    expect(received[0]?.input.googleAdsDetail).toEqual(detail);
+    const rejected = await client.callTool({ name: "ask", arguments: {
+      question: "搜索词明细", googleAdsDetail: { table: "searchkey", startDate: "2026-10-01", endDate: "2026-12-07" },
+    } });
+    expect(rejected.isError).toBe(true);
+    expect(received).toHaveLength(1);
   });
 
   it("入参不合法（空问题）被协议层拒绝", async () => {
@@ -360,5 +377,50 @@ describe("MCP 已核对的日趋势", () => {
     const result = await runAskTask({ question: "广告转化趋势", includeDailyChart: true }, ACTOR);
     expect(result.answer).toBe(WORKFLOW_RESULT.finalAnswer);
     expect(result.dailyChart).toBeUndefined();
+  });
+});
+
+describe("MCP 查询 Google Ads 全部明细", () => {
+  const detailScope = { table: "keyword" as const, startDate: "2026-12-01", endDate: "2026-12-07", limit: 2 };
+  const DETAIL = {
+    table: "keyword", tableRef: "data.google_ads_daily_keyword_metrics", modelName: "Google Ads 关键词日指标",
+    status: "complete", coverage: { from: "2026-10-01", to: "2026-12-08" }, scope: detailScope,
+    columns: ["stat_date", "criterion_id", "clicks"],
+    rows: [{ stat_date: "2026-12-01", criterion_id: "1", clicks: 3 }, { stat_date: "2026-12-01", criterion_id: "2", clicks: 5 }],
+    totalRows: 5, offset: 0, returnedRows: 2, nextOffset: 2, notes: [],
+  };
+
+  it("googleAdsDetail 直查：不走工作流，逐行返回明细与续页偏移，落库不重复存明细行", async () => {
+    mocks.readGoogleAdsDetail.mockResolvedValue(DETAIL);
+    const result = await runAskTask({ question: "关键词明细", googleAdsDetail: detailScope }, ACTOR);
+    expect(mocks.readGoogleAdsDetail).toHaveBeenCalledWith(detailScope);
+    expect(mocks.runAgentWorkflow).not.toHaveBeenCalled();
+    expect(result.googleAdsDetail?.rows).toHaveLength(2);
+    expect(result.answer).toContain("共 5 行明细");
+    expect(result.answer).toContain("offset=2");
+    const created = mocks.prisma.question.create.mock.calls[0]![0] as { data: { context: Record<string, unknown> } };
+    expect(created.data.context.googleAdsDetail).toEqual(detailScope);
+    const saved = mocks.prisma.question.update.mock.calls.at(-1)![0] as { data: { status: string; answer: { googleAdsDetail: Record<string, unknown> } } };
+    expect(saved.data.status).toBe("completed");
+    expect(saved.data.answer.googleAdsDetail).not.toHaveProperty("rows");
+    expect(saved.data.answer.googleAdsDetail.totalRows).toBe(5);
+  });
+
+  it("googleAdsDetail 不能与 googleAdsReport / responseSchema / 追问同用", async () => {
+    const report = { customerId: "1000000001", campaignId: "1", startDate: "2026-12-01", endDate: "2026-12-01" };
+    await expect(runAskTask({ question: "x", googleAdsDetail: detailScope, googleAdsReport: report }, ACTOR)).rejects.toThrow("不能同用");
+    await expect(runAskTask({ question: "x", googleAdsDetail: detailScope, parentQuestionId: "question_0" }, ACTOR)).rejects.toThrow("不能与");
+    expect(mocks.readGoogleAdsDetail).not.toHaveBeenCalled();
+    expect(mocks.prisma.question.create).not.toHaveBeenCalled();
+  });
+
+  it("自然语言问答放宽表格行数上限到 300；includeTables 返回原始查询表格", async () => {
+    const tables = [{ title: "搜索词 Top", columns: ["search_term", "clicks"], rows: [{ search_term: "a", clicks: 1 }] }];
+    mocks.runAgentWorkflow.mockResolvedValue({ ...WORKFLOW_RESULT, dataFindings: { charts: [], tables, sql: [] } });
+    const without = await runAskTask({ question: "上周搜索词点击 Top" }, ACTOR);
+    expect(mocks.runAgentWorkflow).toHaveBeenLastCalledWith(expect.objectContaining({ tableRowLimit: 300 }));
+    expect(without).not.toHaveProperty("tables");
+    const withTables = await runAskTask({ question: "上周搜索词点击 Top", includeTables: true }, ACTOR);
+    expect(withTables.tables).toEqual(tables);
   });
 });

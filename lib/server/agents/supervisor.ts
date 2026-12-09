@@ -355,6 +355,8 @@ export interface RunWorkflowOptions {
   responseSchema?: ResponseSchemaSpec;
   /** 仅 MCP 等同步消费方开启：完整成功后才输出正文，允许安全扩容重试。 */
   bufferOutput?: boolean;
+  /** 查询结果注册为表格的行数上限（缺省 60；MCP 放宽以便返回/抽取明细行） */
+  tableRowLimit?: number;
 }
 
 export interface WorkflowResult {
@@ -381,6 +383,7 @@ export async function runAgentWorkflow(options: RunWorkflowOptions): Promise<Wor
     apiMode: options.apiMode,
     history: options.history,
     sink: options.sink,
+    tableRowLimit: options.tableRowLimit,
   });
 
   ctx.sink({ type: "meta", questionId: options.questionId, model: getDefaultModel() });

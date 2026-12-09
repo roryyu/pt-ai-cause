@@ -128,7 +128,7 @@ export const GOOGLE_ADS_LOCAL_GUIDE = `Google Ads 广告投放数据已同步落
   · 搜索词 data.google_ads_daily_searchkey_metrics：source=KEYWORD（搜索词×触发关键词，ad_group_id+criterion_id 关联关键词表）/PMAX（只到 Campaign 级）。**百万行级大表：每次查询必须限定 stat_date 区间（WHERE stat_date BETWEEN ...）、必须聚合（GROUP BY/SUM 等）并带 LIMIT（≤300），禁止明细扫描；算子查询必须同时传 from 与 to**，否则会被拒绝。
   · tCPA data.google_ads_daily_campaign_tcpa_metrics：日×账户×Campaign，只含当日设有目标 CPA 的行（无行≠目标为 0）。average_target_cpa 为当日流量加权平均目标；期间实际 CPA 必须 SUM(cost)/SUM(conversions)，不能平均每日 cost_per_conversion；期间目标用按花费加权 SUM(average_target_cpa*cost)/SUM(cost)；可与日报表按 stat_date+customer_id+campaign_id 一对一关联。
 - 取数：优先 run_operator（语义模型「Google Ads 投放日指标 / 转化事件 / 关键词 / 素材 / 搜索词 / Campaign 目标CPA日指标」，指标 key 以算子指标目录为准，同名指标用表名限定，如 google_ads_daily_metrics.clicks、google_ads_daily_keyword_metrics.cost）——分组/排名用 aggregate、趋势用 timeseries、下钻用 filter；跨表关联、名称模糊匹配等算子无法表达的统计用 sql_query（仅限上述 6 张表）。
-- 口径纪律：金额为账户币种（currency_code 列），不同币种金额不得相加；ctr 等 rate/share 列为 0~1 比例，跨行汇总须用基列重算（CTR=SUM(clicks)/SUM(impressions)、CPC=SUM(cost)/SUM(clicks)），不能平均每日比率；conversions 可含小数归因信用且回传有延迟，不等同商店下载数。
+- 口径纪律：金额为账户币种（currency_code 列），不同币种金额不得相加；涉及金额的查询须一并 SELECT/GROUP BY currency_code，回答按该币种标注单位（如 USD），不得默认写成人民币/元/¥；ctr 等 rate/share 列为 0~1 比例，跨行汇总须用基列重算（CTR=SUM(clicks)/SUM(impressions)、CPC=SUM(cost)/SUM(clicks)），不能平均每日比率；conversions 可含小数归因信用且回传有延迟，不等同商店下载数。
 - 新鲜度：数据 T+1；目标日期超出该表「本地数据范围」时如实说明尚未同步并建议补同步（POST /api/v1/syncs/google-ads），勿用陈旧数据冒充最新，不尝试直连 Google Ads API。
 - 全源覆盖原则不变：问题涉及 GA4/Google Ads 等可得的指标时，各源分别取数后分源汇总；Google Ads 一侧改查本地表，其余源取数方式不变。
 - ${API_FAILURE_CONTINUE_HINT} ${API_EMPTY_CONTINUE_HINT}`;

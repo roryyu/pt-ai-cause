@@ -253,3 +253,23 @@ describe("largeTableOperatorViolation（搜索词大表算子须传 from/to）",
     expect(largeTableSqlViolation("SELECT * FROM data.google_ads_daily_keyword_metrics")).toBeNull();
   });
 });
+
+describe("查询结果注册为表格的行数上限 tableRowLimit", () => {
+  const rowsOf = (n: number) => Array.from({ length: n }, (_, i) => ({ n: i }));
+
+  it("缺省 60 行：超过 60 行的结果不注册为表格", async () => {
+    const ctx = makeCtx();
+    expect(ctx.tableRowLimit).toBe(60);
+    queryMock.mockResolvedValueOnce({ columns: ["n"], rows: rowsOf(61), rowCount: 61, elapsedMs: 1, truncated: false });
+    await createSqlQueryTool(ctx).invoke({ sql: "SELECT n FROM data.channel_daily_metrics" });
+    expect(ctx.dataFindings.tables).toHaveLength(0);
+  });
+
+  it("MCP 放宽到 300 行：200 行结果注册为表格并保留全部行", async () => {
+    const ctx = createRunContext({ questionId: "q", question: "q", sink: () => {}, tableRowLimit: 300 });
+    queryMock.mockResolvedValueOnce({ columns: ["n"], rows: rowsOf(200), rowCount: 200, elapsedMs: 1, truncated: false });
+    await createSqlQueryTool(ctx).invoke({ sql: "SELECT n FROM data.channel_daily_metrics" });
+    expect(ctx.dataFindings.tables).toHaveLength(1);
+    expect(ctx.dataFindings.tables[0]!.rows).toHaveLength(200);
+  });
+});
