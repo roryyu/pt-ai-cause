@@ -4,7 +4,7 @@ import { executeReadOnlyQuery, introspectSchema } from "@/lib/server/connectors/
 import { webSearch, fetchPage } from "@/lib/server/connectors/web";
 import { executeGraphQLQuery, type RestRequestInput } from "@/lib/server/connectors/api";
 import { withDeadline, QueryTimeoutError, API_QUERY_TIMEOUT_MS } from "@/lib/server/connectors/deadline";
-import { cachedRestRequest, isAdjustEndpoint, normalizeAdjustReportParams } from "@/lib/server/connectors/api-cache";
+import { cachedRestRequest, isAdjustEndpoint } from "@/lib/server/connectors/api-cache";
 import { parseCsvTable, csvTableToObjects } from "@/lib/server/connectors/csv";
 import { runMcpReactAgent } from "@/lib/server/connectors/mcp";
 import { displayEndpoint, listDataSources, type ResolvedDataSource } from "@/lib/server/connectors/datasources";
@@ -16,7 +16,7 @@ import { env } from "@/lib/env";
 import { DEMO_SEMANTIC_MODELS, semanticContextSummary, type SemanticModelDef } from "@/lib/server/semantic/semantic-query";
 import type { AgentRunContext, ChartSpec, TablePayload } from "./events";
 import { nextStepId } from "./events";
-import { GA4_QUERY_GUIDE, GOOGLE_ADS_LOCAL_GUIDE, ADJUST_LOCAL_GUIDE, GOOGLE_ADS_API_GUIDE, ADJUST_API_GUIDE, API_FAILURE_CONTINUE_HINT, API_EMPTY_CONTINUE_HINT } from "./prompts";
+import { GA4_QUERY_GUIDE, GOOGLE_ADS_LOCAL_GUIDE, GOOGLE_ADS_API_GUIDE, API_FAILURE_CONTINUE_HINT, API_EMPTY_CONTINUE_HINT } from "./prompts";
 import { serializeGoogleAdsResult } from "@/lib/server/connectors/google-ads";
 
 /**
@@ -29,6 +29,38 @@ import { serializeGoogleAdsResult } from "@/lib/server/connectors/google-ads";
  * 每个工具执行时通过 ctx.sink 实时推送 tool_call / tool_result 事件，
  * 前端可完整展示 Agent 的每一步动作与产出。
  */
+
+// ─── 问答数据范围（/ask 链路不查询 Adjust 数据） ───────────────────────────────
+
+/** /ask 不可查询的本地表（Adjust 同步落地表）：sql_query 拒绝、inspect_schema 隐藏 */
+const ASK_EXCLUDED_TABLES = new Set(["adjust_daily_metrics"]);
+
+/** /ask 可用的已同步落地白名单表（LOCAL_SYNCED_TABLES 去掉不可查询的表） */
+const ASK_SYNCED_TABLES = new Set([...LOCAL_SYNCED_TABLES].filter((t) => !ASK_EXCLUDED_TABLES.has(t)));
+
+/** 是否为 Adjust 官方域名 API 源（/ask 链路不装配、不展示） */
+export function isAdjustSource(source: Pick<ResolvedDataSource, "type" | "apiConfig">): boolean {
+  return source.type === "api" && isAdjustEndpoint(source.apiConfig?.endpoint ?? "");
+}
+
+/** 剔除 Adjust 语义模型（纯函数）：落地表为 Adjust 表，或血缘关联 Adjust 数据源 */
+export function excludeAdjustModels(
+  models: SemanticModelDef[],
+  sources: Array<Pick<ResolvedDataSource, "id" | "type" | "apiConfig">>,
+): SemanticModelDef[] {
+  const adjustSourceIds = new Set(sources.filter(isAdjustSource).map((s) => s.id));
+  return models.filter((m) =>
+    !ASK_EXCLUDED_TABLES.has(m.table.toLowerCase()) && !(m.dataSourceId && adjustSourceIds.has(m.dataSourceId)));
+}
+
+/** /ask 可用的语义模型：运行时全量模型（内置 + DB 自定义）剔除 Adjust 模型 */
+export async function askSemanticModels(): Promise<SemanticModelDef[]> {
+  const [models, sources] = await Promise.all([
+    runtimeSemanticModels(),
+    listDataSources().catch(() => [] as ResolvedDataSource[]),
+  ]);
+  return excludeAdjustModels(models, sources);
+}
 
 // ─── 数据分析工具 ─────────────────────────────────────────────────────────────
 
@@ -44,20 +76,20 @@ export function runOperatorToolDescription(models?: SemanticModelDef[]): string 
 - filter 条件下钻：input {model, filters?(维度Id到维度值的对象，如 {"ad_channel":"Meta"}), from?, to?}，按模型全维度分组输出全部指标，用于下钻验证
 - transform 派生指标：input {from?, to?}，按月输出投放归因派生指标：CPI（花费/下载）、CPM、CTR、点击注册率、FD 率、RD 率、ROI（充值金额/花费）
 - join 跨源关联：input {from?, to?}，投放日汇总 × 投放计划表，按渠道×承接端对比实际效果与计划累计口径
-所有算子只按「语义指标 key + 维度 id」取数：数据源路由（本地 PG 库 / 外部 API 源的本地缓存+API 直查）由算子依据指标所属数据源自动决定，你无需也不能指定 sourceId、path 或上游 slug。Google Ads 与 Adjust 指标例外：已同步落地本地表（data.google_ads_daily_metrics / data.adjust_daily_metrics），一律本地查询（不直连 API），目标日期超出本地范围时如实说明并建议补同步；其他外部 API 源的最新或明细数据同样用 aggregate、filter——指定语义指标 key 与维度 id 即可，目标日期超出本地范围时算子会自动直连 API 取回。
-可用指标（metric 参数取值·各数据源平等构成统一数据集合）。指标 id 若形如「表名.指标」（如 adjust_daily_metrics.impressions）表示该指标同时存在于多个数据源，须带表名限定精确指定来源；裸 id（如 spend）表示全局唯一。同名指标分属不同源时是彼此独立的数据（如 BI 同步的 channel_daily_metrics.impressions 与 Adjust 归因的 adjust_daily_metrics.impressions），无优先级——问题涉及该指标时须用各限定 key 每个来源分别取数，最后汇总对比，不得只取其一：
+所有算子只按「语义指标 key + 维度 id」取数：数据源路由（本地 PG 库 / 外部 API 源的本地缓存+API 直查）由算子依据指标所属数据源自动决定，你无需也不能指定 sourceId、path 或上游 slug。Google Ads 指标例外：已同步落地本地表（data.google_ads_daily_metrics），一律本地查询（不直连 API），目标日期超出本地范围时如实说明并建议补同步；其他外部 API 源的最新或明细数据同样用 aggregate、filter——指定语义指标 key 与维度 id 即可，目标日期超出本地范围时算子会自动直连 API 取回。
+可用指标（metric 参数取值·各数据源平等构成统一数据集合）。指标 id 若形如「表名.指标」（如 google_ads_daily_metrics.impressions）表示该指标同时存在于多个数据源，须带表名限定精确指定来源；裸 id（如 spend）表示全局唯一。同名指标分属不同源时是彼此独立的数据（如 BI 同步的 channel_daily_metrics.impressions 与 Google Ads 的 google_ads_daily_metrics.impressions），无优先级——问题涉及该指标时须用各限定 key 每个来源分别取数，最后汇总对比，不得只取其一：
 ${operatorMetricCatalogSummary(models)}
 各模型可用维度（aggregate 的 groupBy / filter 的 filters 键）：
 ${operatorDimensionCatalogSummary(models)}
 日期格式 YYYY-MM-DD。`;
 }
 
-/** run_operator 工具描述（运行时全量语义模型：内置 + DB 自定义） */
+/** run_operator 工具描述（/ask 可用语义模型：内置 + DB 自定义，已剔除 Adjust） */
 export async function runtimeRunOperatorToolDescription(): Promise<string> {
-  return runOperatorToolDescription(await runtimeSemanticModels());
+  return runOperatorToolDescription(await askSemanticModels());
 }
 
-/** 执行数据分析算子（算子优先于自由 SQL，结果自动注册为表格） */
+/** 执行数据分析算子（算子优先于自由 SQL，结果自动注册为表格；仅可寻址 /ask 可用语义模型） */
 export function createRunOperatorTool(ctx: AgentRunContext, description?: string) {
   return tool(
     async (input: { operatorId: (typeof DATA_OPERATOR_IDS)[number]; input: Record<string, unknown> }) => {
@@ -65,7 +97,7 @@ export function createRunOperatorTool(ctx: AgentRunContext, description?: string
       const startedAt = Date.now();
       ctx.sink({ type: "tool_call", stepId, tool: "run_operator", input });
       try {
-        const result = await runOperator(input.operatorId, input.input);
+        const result = await runOperator(input.operatorId, input.input, { models: await askSemanticModels() });
         if (!result.ok) {
           ctx.sink({
             type: "tool_result", stepId, tool: "run_operator",
@@ -129,14 +161,19 @@ export function createSqlQueryTool(ctx: AgentRunContext) {
       const startedAt = Date.now();
       ctx.sink({ type: "tool_call", stepId, tool: "sql_query", input });
       try {
-        // 受限模式：本地 SQL 总开关关闭时，仅放行已同步落地白名单表（Google Ads / Adjust 每日指标），
+        const reject = (msg: string, summary = "拒绝本地查询（受限模式）") => {
+          ctx.sink({ type: "tool_result", stepId, tool: "sql_query", summary });
+          return JSON.stringify({ error: msg });
+        };
+        // 问答数据范围：不可查询的表（Adjust 同步落地表）无论总开关如何一律拦截
+        const excluded = [...ASK_EXCLUDED_TABLES].find((t) => new RegExp(`\\b${t}\\b`, "i").test(input.sql));
+        if (excluded) {
+          return reject(`表 ${excluded} 不在问答查询范围内，不可查询`, `拒绝查询表 ${excluded}`);
+        }
+        // 受限模式：本地 SQL 总开关关闭时，仅放行已同步落地白名单表（Google Ads 每日指标），
         // 其他本地表与跨 schema 引用一律拦截（与算子白名单豁免同口径）
         if (!env.ASK_LOCAL_SQL_ENABLED) {
-          const allowed = [...LOCAL_SYNCED_TABLES];
-          const reject = (msg: string) => {
-            ctx.sink({ type: "tool_result", stepId, tool: "sql_query", summary: `拒绝本地查询（受限模式）` });
-            return JSON.stringify({ error: msg });
-          };
+          const allowed = [...ASK_SYNCED_TABLES];
           if (!allowed.some((t) => new RegExp(`\\b${t}\\b`, "i").test(input.sql))) {
             return reject(`本地 SQL 总开关已关闭（ASK_LOCAL_SQL_ENABLED=false），当前仅开放已同步落地表 ${allowed.map((t) => `data.${t}`).join("/")}；SQL 必须查询这些表。其他本地表不可查询；GA4 等未落地 API 源用 query_api_source。`);
           }
@@ -146,7 +183,7 @@ export function createSqlQueryTool(ctx: AgentRunContext) {
           const allTables = await introspectSchema(env.DATABASE_URL, "data");
           const hitOther = allTables
             .map((t) => t.table)
-            .filter((t) => !LOCAL_SYNCED_TABLES.has(t.toLowerCase()))
+            .filter((t) => !ASK_SYNCED_TABLES.has(t.toLowerCase()))
             .find((t) => new RegExp(`\\b${t}\\b`, "i").test(input.sql));
           if (hitOther) {
             return reject(`受限模式下表 ${hitOther} 不可查询，仅开放 ${allowed.map((t) => `data.${t}`).join("/")}；请只围绕白名单表拼 SQL`);
@@ -191,8 +228,8 @@ export function createSqlQueryTool(ctx: AgentRunContext) {
     {
       name: "sql_query",
       description: env.ASK_LOCAL_SQL_ENABLED
-        ? `对 PostgreSQL 数据库执行只读 SELECT 查询（search_path=data，仅限本地 BI/演示表与已同步落地表）。常用表：daily_metrics(stat_date,region,channel,gmv,orders,active_users,new_users,conversion_rate,avg_order_value)、orders(order_no,user_id,region,channel,category,product_id,amount,quantity,status,created_at)、products(name,category,price,cost)、regions(name,tier)、channel_daily_metrics(stat_date,ad_channel,platform,region,spend,impressions,clicks,downloads,registrations,fd_users,fd_amount,rd_users,rd_amount；投放渠道效果分析：ad_channel取值Meta/X/TikTok，platform取值app/web，fd=首次充钱，rd=召回再充钱)、channel_campaigns(campaign_no,ad_channel,platform,objective,campaign_name,status,start_date,daily_budget,total_spend,downloads,registrations,fd_users,rd_users)、google_ads_daily_metrics(Google Ads 投放日指标，日×客户账户×Campaign；stat_date,customer_id,customer_name,campaign_id,campaign_name,campaign_status,currency_code,impressions,clicks,cost,conversions 等)、adjust_daily_metrics(Adjust 归因投放日指标，日×渠道×国家×OS×计划；stat_date,network,country_code,os_name,campaign_network,impressions,clicks,installs,sessions,daus,cost,register_cnt,first_deposit_cnt,recall_deposit_cnt 等)。完整表/列结构用 inspect_schema 确认。日期类 stat_date 列为 DATE 类型。仅允许单条 SELECT/WITH 语句。`
-        : `对 PostgreSQL 数据库执行只读 SELECT 查询（search_path=data）。本地 SQL 总开关已关闭，当前仅开放已同步落地表 data.google_ads_daily_metrics 与 data.adjust_daily_metrics（均由定时同步 T+1 入库）。Google Ads：日×客户账户×Campaign，主要列 stat_date(DATE)、customer_id/customer_name、campaign_id/campaign_name/campaign_status、currency_code、impressions/clicks/cost/cost_micros/conversions 等；Adjust：日×渠道×国家×OS×计划，主要列 stat_date(DATE)、network/country_code/os_name/campaign_network、impressions/clicks/installs/sessions/daus/cost/register_cnt/first_deposit_cnt/recall_deposit_cnt 等（完整结构用 inspect_schema）。金额为账户币种；ctr 等 rate/share 列为 0~1 比例，跨行汇总须用基列重算（如 CTR=SUM(clicks)/SUM(impressions)）。其他本地表一律不可查询；GA4 等未落地 API 源用 query_api_source。仅允许单条 SELECT/WITH 语句。`,
+        ? `对 PostgreSQL 数据库执行只读 SELECT 查询（search_path=data，仅限本地 BI/演示表与已同步落地表）。常用表：daily_metrics(stat_date,region,channel,gmv,orders,active_users,new_users,conversion_rate,avg_order_value)、orders(order_no,user_id,region,channel,category,product_id,amount,quantity,status,created_at)、products(name,category,price,cost)、regions(name,tier)、channel_daily_metrics(stat_date,ad_channel,platform,region,spend,impressions,clicks,downloads,registrations,fd_users,fd_amount,rd_users,rd_amount；投放渠道效果分析：ad_channel取值Meta/X/TikTok，platform取值app/web，fd=首次充钱，rd=召回再充钱)、channel_campaigns(campaign_no,ad_channel,platform,objective,campaign_name,status,start_date,daily_budget,total_spend,downloads,registrations,fd_users,rd_users)、google_ads_daily_metrics(Google Ads 投放日指标，日×客户账户×Campaign；stat_date,customer_id,customer_name,campaign_id,campaign_name,campaign_status,currency_code,impressions,clicks,cost,conversions 等)。完整表/列结构用 inspect_schema 确认。日期类 stat_date 列为 DATE 类型。仅允许单条 SELECT/WITH 语句。`
+        : `对 PostgreSQL 数据库执行只读 SELECT 查询（search_path=data）。本地 SQL 总开关已关闭，当前仅开放已同步落地表 data.google_ads_daily_metrics（由定时同步 T+1 入库）：日×客户账户×Campaign，主要列 stat_date(DATE)、customer_id/customer_name、campaign_id/campaign_name/campaign_status、currency_code、impressions/clicks/cost/cost_micros/conversions 等（完整结构用 inspect_schema）。金额为账户币种；ctr 等 rate/share 列为 0~1 比例，跨行汇总须用基列重算（如 CTR=SUM(clicks)/SUM(impressions)）。其他本地表一律不可查询；GA4 等未落地 API 源用 query_api_source。仅允许单条 SELECT/WITH 语句。`,
       schema: z.object({
         sql: z.string().describe("只读 SQL 查询语句（SELECT 或 WITH 开头）"),
       }),
@@ -200,11 +237,12 @@ export function createSqlQueryTool(ctx: AgentRunContext) {
   );
 }
 
-/** 查看库表结构（受限模式下仅暴露已同步落地白名单表） */
+/** 查看库表结构（受限模式下仅暴露已同步落地白名单表；不可查询的表始终隐藏） */
 export function createInspectSchemaTool(ctx: AgentRunContext) {
   const visibleTables = async () => {
-    const tables = await introspectSchema(env.DATABASE_URL, "data");
-    return env.ASK_LOCAL_SQL_ENABLED ? tables : tables.filter((t) => LOCAL_SYNCED_TABLES.has(t.table.toLowerCase()));
+    const tables = (await introspectSchema(env.DATABASE_URL, "data"))
+      .filter((t) => !ASK_EXCLUDED_TABLES.has(t.table.toLowerCase()));
+    return env.ASK_LOCAL_SQL_ENABLED ? tables : tables.filter((t) => ASK_SYNCED_TABLES.has(t.table.toLowerCase()));
   };
   return tool(
     async (input: { table?: string }) => {
@@ -240,7 +278,7 @@ export function createInspectSchemaTool(ctx: AgentRunContext) {
     },
     {
       name: "inspect_schema",
-      description: "查看 data schema 的表结构：不传 table 返回所有可见表概览；传 table 返回该表列名与类型。本地 SQL 总开关关闭时仅可见已同步落地表（如 google_ads_daily_metrics、adjust_daily_metrics）。",
+      description: "查看 data schema 的表结构：不传 table 返回所有可见表概览；传 table 返回该表列名与类型。本地 SQL 总开关关闭时仅可见已同步落地表（如 google_ads_daily_metrics）。",
       schema: z.object({
         table: z.string().optional().describe("表名（可选），如 daily_metrics"),
       }),
@@ -461,18 +499,18 @@ export function createRecordFindingTool(ctx: AgentRunContext) {
 
 // ─── 外部数据源工具（已注册的 api / mcp 数据源） ────────────────────────────
 
-/** 已同步落地本地模型是否已挂载（Google Ads / Adjust；workers 装配受限 sql_query/inspect_schema 的依据） */
+/** 已同步落地本地模型是否已挂载（Google Ads；workers 装配受限 sql_query/inspect_schema 的依据） */
 export async function localSyncedModelExists(): Promise<boolean> {
   try {
-    const models = await runtimeSemanticModels();
-    return models.some((m) => LOCAL_SYNCED_TABLES.has(m.table.toLowerCase()));
+    const models = await askSemanticModels();
+    return models.some((m) => ASK_SYNCED_TABLES.has(m.table.toLowerCase()));
   } catch {
     return false;
   }
 }
 
 /** 数据源清单描述（供工具 description / 提示词枚举）
- * @param options.direct API 直查模式（ask 下拉指定 Google Ads / Adjust）：标注为直查并换用 API 指引，不再提本地落地表
+ * @param options.direct API 直查模式（ask 下拉指定 Google Ads）：标注为直查并换用 API 指引，不再提本地落地表
  * @param options.withGuides 是否附带协议指引（缺省 true）；提示词已单独注入指引时传 false 避免重复 */
 export function externalSourcesSummary(sources: ResolvedDataSource[], options?: { direct?: boolean; withGuides?: boolean }): string {
   const direct = options?.direct ?? false;
@@ -482,11 +520,6 @@ export function externalSourcesSummary(sources: ResolvedDataSource[], options?: 
         return direct
           ? `- ${s.name}（sourceId=${s.id}，API·Google Ads 官方 API 直查，POST + path=操作名 + JSON body）`
           : `- ${s.name}（sourceId=${s.id}，API·Google Ads，已同步落地 data.google_ads_daily_metrics；取数一律本地算子/SQL，不再经 query_api_source 直查）`;
-      }
-      if (s.type === "api" && isAdjustEndpoint(s.apiConfig?.endpoint ?? "")) {
-        return direct
-          ? `- ${s.name}（sourceId=${s.id}，API·Adjust Reports Service 直查，GET + query 参数，${displayEndpoint(s)}）`
-          : `- ${s.name}（sourceId=${s.id}，API·Adjust，已同步落地 data.adjust_daily_metrics；取数一律本地算子/SQL，不再经 query_api_source 直查）`;
       }
       if (s.type === "api" && s.apiConfig?.protocol === "ga4") {
         return `- ${s.name}（sourceId=${s.id}，API·GA4 官方 SDK，${displayEndpoint(s)}）`;
@@ -501,13 +534,11 @@ export function externalSourcesSummary(sources: ResolvedDataSource[], options?: 
   if (direct) {
     return [summary,
       sources.some((s) => s.apiConfig?.protocol === "google_ads") ? GOOGLE_ADS_API_GUIDE : "",
-      sources.some((s) => s.type === "api" && isAdjustEndpoint(s.apiConfig?.endpoint ?? "")) ? ADJUST_API_GUIDE : "",
     ].filter(Boolean).join("\n");
   }
   return [summary,
     sources.some((s) => s.apiConfig?.protocol === "ga4") ? GA4_QUERY_GUIDE : "",
     sources.some((s) => s.apiConfig?.protocol === "google_ads") ? GOOGLE_ADS_LOCAL_GUIDE : "",
-    sources.some((s) => s.type === "api" && isAdjustEndpoint(s.apiConfig?.endpoint ?? "")) ? ADJUST_LOCAL_GUIDE : "",
   ].filter(Boolean).join("\n");
 }
 
@@ -595,11 +626,12 @@ function preserveApiResult(ctx: AgentRunContext, output: string, sourceId: strin
 }
 
 /** 调用已注册 API 数据源（REST/GraphQL，预算：单次任务最多 6 次）。
- * 默认链路下 Google Ads / Adjust 源已切本地落地表，不再装配进本工具（sourceId 查找不到即拒绝，从源头断开 API 直查路径）。
- * options.direct=true（ask 下拉显式选择直查）时放行这两类源，并启用其协议校验/参数纠正。 */
+ * Adjust 源不在 /ask 查询范围内，任何模式都不装配（sourceId 查找不到即拒绝）；
+ * 默认链路下 Google Ads 源已切本地落地表，同样不装配。
+ * options.direct=true（ask 下拉显式选择直查）时放行 Google Ads 源，并启用其协议校验。 */
 export function createApiSourceTool(ctx: AgentRunContext, sources: ResolvedDataSource[], options?: { direct?: boolean }) {
   const direct = options?.direct ?? false;
-  const apiSources = sources.filter((s) => s.type === "api" && s.apiConfig && (direct || (s.apiConfig.protocol !== "google_ads" && !isAdjustEndpoint(s.apiConfig.endpoint))));
+  const apiSources = sources.filter((s) => s.type === "api" && s.apiConfig && !isAdjustSource(s) && (direct || s.apiConfig.protocol !== "google_ads"));
   const terminalResults = new Map<string, string>();
   let calls = 0;
   return tool(
@@ -655,13 +687,11 @@ export function createApiSourceTool(ctx: AgentRunContext, sources: ResolvedDataS
               parsedBody = input.body;
             }
           }
-          // 默认链路：Adjust / Google Ads 源已在装配层过滤（切本地落地表），无需专用参数拦截。
-          // 直查模式：按各自协议守卫入参——Google Ads 只能 POST + 操作模板，Adjust 只能 GET + query 参数，
-          // 并对 date_period 做机械纠正（模型常混用 GA4 日期写法），不合法直接本地拦截，不白耗上游 400。
+          // 默认链路：Google Ads 源已在装配层过滤（切本地落地表），无需专用参数拦截。
+          // 直查模式：按协议守卫入参——Google Ads 只能 POST + 操作模板，不合法直接本地拦截，不白耗上游 400。
           let requestInput: RestRequestInput = {
             method: input.method ?? "GET", path: input.path, params: input.params, body: parsedBody,
           };
-          let paramFixes: string[] = [];
           if (direct && source.apiConfig.protocol === "google_ads") {
             if (input.method && input.method !== "POST") {
               return JSON.stringify({ error: 'Google Ads 直查必须 method="POST"，path 为操作名（accounts/account/clients/campaigns/conversionActions/report），条件放 body' });
@@ -671,22 +701,12 @@ export function createApiSourceTool(ctx: AgentRunContext, sources: ResolvedDataS
             }
             requestInput = { method: "POST", path: input.path, body: parsedBody };
           }
-          if (direct && isAdjustEndpoint(source.apiConfig.endpoint)) {
-            if (input.method && input.method !== "GET") {
-              return JSON.stringify({ error: "Adjust Reports Service 只支持 GET，条件全部放 params（dimensions/metrics/date_period）" });
-            }
-            const normalized = normalizeAdjustReportParams(input.params ?? {});
-            if (!normalized.ok) return JSON.stringify({ error: normalized.error });
-            paramFixes = normalized.fixes;
-            requestInput = { method: "GET", path: input.path || "report", params: normalized.params };
-          }
           const result = await cachedRestRequest(source.apiConfig, requestInput, { sourceId: source.id });
           ctx.sink({
             type: "tool_result", stepId, tool: "query_api_source",
-            summary: (result.fromCache
+            summary: result.fromCache
               ? `命中缓存（${result.cacheState}）`
-              : `HTTP ${result.status}（${result.elapsedMs}ms）`)
-              + (paramFixes.length ? ` · 参数已纠正：${paramFixes.join("；")}` : ""),
+              : `HTTP ${result.status}（${result.elapsedMs}ms）`,
             elapsedMs: Date.now() - startedAt,
           });
           if (source.apiConfig.protocol === "google_ads") return serializeGoogleAdsResult(result, source);
@@ -707,10 +727,9 @@ export function createApiSourceTool(ctx: AgentRunContext, sources: ResolvedDataS
               note: table.rows.length > 200 ? `共 ${table.rows.length} 行，已截断至前 200 行` : "",
               fromCache: result.fromCache,
               cacheState: result.cacheState,
-              ...(paramFixes.length ? { paramFixes } : {}),
             });
           }
-          return JSON.stringify({ status: result.status, body: result.body, truncated: result.truncated, fromCache: result.fromCache, cacheState: result.cacheState, ...(paramFixes.length ? { paramFixes } : {}) });
+          return JSON.stringify({ status: result.status, body: result.body, truncated: result.truncated, fromCache: result.fromCache, cacheState: result.cacheState });
         } catch (error) {
           const google = source.apiConfig.protocol === "ga4" || source.apiConfig.protocol === "google_ads";
           // Google 源保留具体错误（模板校验等参数级信息，不含凭证；上游错误已经 googleAdsError 脱敏、不会走到这里），
@@ -729,13 +748,13 @@ export function createApiSourceTool(ctx: AgentRunContext, sources: ResolvedDataS
     {
       name: "query_api_source",
       description: direct
-        ? `直查已注册的官方 API 数据源获取数据（只读，经限流与退避重试）。本轮为用户显式指定的 API 直查模式：本工具是唯一取数通路，没有本地算子/SQL 可用，不得改用其他来源。整个任务最多调用 6 次。严格按下方协议指引填参（Google Ads：POST + path=操作名 + JSON body；Adjust：GET + params 的 dimensions/metrics/date_period）。可用数据源与协议指引：\n${externalSourcesSummary(apiSources, { direct: true })}`
-        : `调用已注册的外部 API 数据源获取数据（只读，经查询缓存与限流，命中缓存不消耗上游配额）。REST 源传 path/method/params/body，CSV 响应自动结构化为表格；GraphQL 源传 graphqlQuery/variables（禁止 mutation）。整个任务最多调用 6 次。注意：已建模的报告类指标/维度取数应优先用 run_operator（aggregate/filter 会依据指标所属数据源自动路由本地或直连对应 API 源），本工具用于 GA4 官方 SDK 报告及语义层未建模的自由 API 探索；Google Ads 与 Adjust 已切本地落地表（data.google_ads_daily_metrics / data.adjust_daily_metrics），用本地算子/SQL 查询，不在本工具内。全源覆盖：本地算子/SQL 取数完成后，问题涉及 GA4 可提供的指标时仍须调用本工具补齐对应来源，最后分源汇总（用户明确限定单一来源时除外）。可用数据源：\n${externalSourcesSummary(apiSources)}`,
+        ? `直查已注册的官方 API 数据源获取数据（只读，经限流与退避重试）。本轮为用户显式指定的 API 直查模式：本工具是唯一取数通路，没有本地算子/SQL 可用，不得改用其他来源。整个任务最多调用 6 次。严格按下方协议指引填参（Google Ads：POST + path=操作名 + JSON body）。可用数据源与协议指引：\n${externalSourcesSummary(apiSources, { direct: true })}`
+        : `调用已注册的外部 API 数据源获取数据（只读，经查询缓存与限流，命中缓存不消耗上游配额）。REST 源传 path/method/params/body，CSV 响应自动结构化为表格；GraphQL 源传 graphqlQuery/variables（禁止 mutation）。整个任务最多调用 6 次。注意：已建模的报告类指标/维度取数应优先用 run_operator（aggregate/filter 会依据指标所属数据源自动路由本地或直连对应 API 源），本工具用于 GA4 官方 SDK 报告及语义层未建模的自由 API 探索；Google Ads 已切本地落地表（data.google_ads_daily_metrics），用本地算子/SQL 查询，不在本工具内。全源覆盖：本地算子/SQL 取数完成后，问题涉及 GA4 可提供的指标时仍须调用本工具补齐对应来源，最后分源汇总（用户明确限定单一来源时除外）。可用数据源：\n${externalSourcesSummary(apiSources)}`,
       schema: z.object({
         sourceId: z.string().describe("数据源 ID（见工具描述中的可用数据源）"),
-        path: z.string().optional().describe("REST：endpoint 之后的相对路径，如 csv_report（勿重复基础路径）；GA4 仅支持 runReport 或 metadata；Google Ads 为操作名（accounts/account/clients/campaigns/conversionActions/report）；Adjust 为 report 或 csv_report"),
-        method: z.enum(["GET", "POST"]).optional().describe("默认 GET；GA4 runReport 必须 POST，metadata 必须 GET；Google Ads 必须 POST；Adjust 必须 GET"),
-        params: z.record(z.string(), z.string()).optional().describe("REST query 参数；GA4 metadata 仅接受 search；Adjust 用 dimensions/metrics/date_period（Google Ads 不接受 params）"),
+        path: z.string().optional().describe("REST：endpoint 之后的相对路径，如 csv_report（勿重复基础路径）；GA4 仅支持 runReport 或 metadata；Google Ads 为操作名（accounts/account/clients/campaigns/conversionActions/report）"),
+        method: z.enum(["GET", "POST"]).optional().describe("默认 GET；GA4 runReport 必须 POST，metadata 必须 GET；Google Ads 必须 POST"),
+        params: z.record(z.string(), z.string()).optional().describe("REST query 参数；GA4 metadata 仅接受 search（Google Ads 不接受 params）"),
         body: z.string().optional().describe("POST JSON 字符串请求体；GA4 限 20KB，用 dateRanges/dimensions/metrics，不传 property 或凭证；Google Ads 用操作模板字段（customerId/campaignId/startDate/endDate 等）"),
         graphqlQuery: z.string().optional().describe("GraphQL：查询语句（仅 query）"),
         variables: z.record(z.string(), z.unknown()).optional().describe("GraphQL：变量"),
@@ -830,18 +849,19 @@ async function queryTableFreshness(
 }
 
 /**
- * 数据字典（运行时全量语义模型：内置 + DB 自定义，如 Adjust 投放日指标）
+ * 数据字典（/ask 可用语义模型：内置 + DB 自定义，已剔除 Adjust 模型）
  *
  * 关键：为每张表注入「本地数据新鲜度」（时间范围 + 行数）与「来源血缘」，让 LLM 能判断
- * 用户所问日期是否已被本地快照覆盖——已同步落地表（Google Ads / Adjust）一律本地查询，
+ * 用户所问日期是否已被本地快照覆盖——已同步落地表（Google Ads）一律本地查询，
  * 超出范围时如实说明并建议补同步；其他关联 API 源的表范围外由算子自动直连其 API 源取最新。
  */
 export async function runtimeTablesHint(): Promise<string> {
   // models 与 sources 相互独立：并行拉取，避免串行等待（server-sequential-independent-await）
-  const [models, sources] = await Promise.all([
+  const [allModels, sources] = await Promise.all([
     runtimeSemanticModels(),
     listDataSources().catch(() => [] as Array<ResolvedDataSource & { status: string }>),
   ]);
+  const models = excludeAdjustModels(allModels, sources);
   const sourceById = new Map(sources.map((s) => [s.id, s]));
   const lines = await Promise.all(
     models.map(async (m) => {
@@ -854,13 +874,11 @@ export async function runtimeTablesHint(): Promise<string> {
           ? ` | ⚠️ 本地暂无数据（0 行，尚未同步）`
           : ` | 本地数据范围：${fresh.min.slice(0, 10)} ~ ${fresh.max.slice(0, 10)}（${fresh.count} 行）`;
       }
-      // 血缘：已同步落地表（Google Ads / Adjust）一律本地查询；其他关联 API 源的表范围外由算子自动直连补取最新
+      // 血缘：已同步落地表（Google Ads）一律本地查询；其他关联 API 源的表范围外由算子自动直连补取最新
       const src = m.dataSourceId ? sourceById.get(m.dataSourceId) : undefined;
       if (src?.type === "api") {
-        const adjustLocal = isAdjustEndpoint(src.apiConfig?.endpoint ?? "");
-        const googleAdsLocal = src.apiConfig?.protocol === "google_ads";
-        line += googleAdsLocal || adjustLocal
-          ? ` | 数据由「${src.name}」定时同步入库（T+1）：取数一律本地算子/SQL（aggregate/filter/timeseries/anomaly 或 sql_query 查本表），不直连 API；目标日期超出本地数据范围时如实说明并建议补同步（POST /api/v1/syncs/${adjustLocal ? "adjust" : "google-ads"}），勿用陈旧数据冒充最新`
+        line += src.apiConfig?.protocol === "google_ads"
+          ? ` | 数据由「${src.name}」定时同步入库（T+1）：取数一律本地算子/SQL（aggregate/filter/timeseries/anomaly 或 sql_query 查本表），不直连 API；目标日期超出本地数据范围时如实说明并建议补同步（POST /api/v1/syncs/google-ads），勿用陈旧数据冒充最新`
           : ` | 数据由「${src.name}」API 同步入库；查本地范围外的最新/明细数据仍用 aggregate、filter 指定该表的语义指标 key 与维度 id，算子会自动直连该 API 源（经本地缓存+API 直查）取回，无需关心 sourceId/path/上游 slug`;
       }
       return line;
@@ -869,6 +887,6 @@ export async function runtimeTablesHint(): Promise<string> {
   // 本地 SQL 通路断开：字典置顶横幅，本地表仅供结构参考，取数一律经 API 数据源；已同步落地白名单表例外
   const banner = env.ASK_LOCAL_SQL_ENABLED
     ? ""
-    : "⚠️ 本地 SQL 查询已停用（ASK_LOCAL_SQL_ENABLED=false）：除已同步落地白名单表（data.google_ads_daily_metrics、data.adjust_daily_metrics，可用 sql_query/本地算子查询）外，下列本地表仅供结构参考、不可查询；取数一律经 API 数据源——其他已建模 API 源用 run_operator（aggregate/filter/timeseries/anomaly 自动直连 API），GA4 用 query_api_source。\n";
+    : "⚠️ 本地 SQL 查询已停用（ASK_LOCAL_SQL_ENABLED=false）：除已同步落地白名单表（data.google_ads_daily_metrics，可用 sql_query/本地算子查询）外，下列本地表仅供结构参考、不可查询；取数一律经 API 数据源——其他已建模 API 源用 run_operator（aggregate/filter/timeseries/anomaly 自动直连 API），GA4 用 query_api_source。\n";
   return banner + lines.join("\n");
 }

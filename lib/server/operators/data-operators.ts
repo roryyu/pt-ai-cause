@@ -202,7 +202,9 @@ export function operatorDimensionsForModel(
 
 /**
  * 运行时语义模型集合：内置 + DB 自定义（如 Adjust 投放日指标）；
- * DB 不可用时降级为内置模型（纯函数单测与离线场景不阻断）
+ * DB 不可用时降级为内置模型（纯函数单测与离线场景不阻断）。
+ * 各数据算子入口的 modelsOverride 参数缺省即取本集合；调用方（如 /ask 问答链路）
+ * 可传入裁剪后的模型集合，限定算子可寻址的指标/模型范围。
  */
 export async function runtimeSemanticModels(): Promise<SemanticModelDef[]> {
   try {
@@ -582,9 +584,9 @@ export function buildAggregateSql(
   return `SELECT "${dim.column}" AS ${dim.id}, ROUND(${metricAggExpr(entry)}::numeric, 2) AS ${entry.id}\nFROM ${entry.table}\n${where}\nGROUP BY "${dim.column}"\nORDER BY 2 DESC\nLIMIT 200`;
 }
 
-export async function runAggregateOp(input: z.infer<typeof AggregateInput>): Promise<OperatorRunResult> {
+export async function runAggregateOp(input: z.infer<typeof AggregateInput>, modelsOverride?: SemanticModelDef[]): Promise<OperatorRunResult> {
   const start = Date.now();
-  const models = await runtimeSemanticModels();
+  const models = modelsOverride ?? await runtimeSemanticModels();
   const { entry, error } = resolveMetricEntry(input.metric, models);
   if (!entry) return failed("aggregate", new Error(error ?? `未知指标: ${input.metric}`), start);
   const dim = operatorDimensionsForModel(entry.modelId, models).find((d) => d.id === input.groupBy);
@@ -697,9 +699,9 @@ FROM series
 ORDER BY bucket`;
 }
 
-export async function runTimeSeriesOp(input: z.infer<typeof TimeSeriesInput>): Promise<OperatorRunResult> {
+export async function runTimeSeriesOp(input: z.infer<typeof TimeSeriesInput>, modelsOverride?: SemanticModelDef[]): Promise<OperatorRunResult> {
   const start = Date.now();
-  const models = await runtimeSemanticModels();
+  const models = modelsOverride ?? await runtimeSemanticModels();
   const { entry, error } = resolveMetricEntry(input.metric, models);
   if (!entry) return failed("timeseries", new Error(error ?? `未知指标: ${input.metric}`), start);
   if (!entry.supportsTime) {
@@ -786,9 +788,9 @@ ORDER BY ABS((value - roll_avg) / NULLIF(roll_std, 0)) DESC NULLS LAST
 LIMIT 30`;
 }
 
-export async function runAnomalyOp(input: z.infer<typeof AnomalyInput>): Promise<OperatorRunResult> {
+export async function runAnomalyOp(input: z.infer<typeof AnomalyInput>, modelsOverride?: SemanticModelDef[]): Promise<OperatorRunResult> {
   const start = Date.now();
-  const models = await runtimeSemanticModels();
+  const models = modelsOverride ?? await runtimeSemanticModels();
   const { entry, error } = resolveMetricEntry(input.metric, models);
   if (!entry) return failed("anomaly", new Error(error ?? `未知指标: ${input.metric}`), start);
   if (!entry.supportsTime) {
@@ -871,9 +873,9 @@ export function buildFilterSql(
   return `SELECT ${selectCols}\nFROM ${model.schema}.${model.table}\n${where}\nGROUP BY ${groupCols}\nORDER BY ${dims.length + 1} DESC\nLIMIT 200`;
 }
 
-export async function runFilterOp(input: z.infer<typeof FilterInput>): Promise<OperatorRunResult> {
+export async function runFilterOp(input: z.infer<typeof FilterInput>, modelsOverride?: SemanticModelDef[]): Promise<OperatorRunResult> {
   const start = Date.now();
-  const models = await runtimeSemanticModels();
+  const models = modelsOverride ?? await runtimeSemanticModels();
   const model = models.find((m) => m.id === input.model);
   if (!model) {
     const valid = models.map((m) => m.id).join(", ");
@@ -1033,9 +1035,9 @@ GROUP BY 1
 ORDER BY 1`;
 }
 
-export async function runTransformOp(input: z.infer<typeof TransformInput>): Promise<OperatorRunResult> {
+export async function runTransformOp(input: z.infer<typeof TransformInput>, modelsOverride?: SemanticModelDef[]): Promise<OperatorRunResult> {
   const start = Date.now();
-  const models = await runtimeSemanticModels();
+  const models = modelsOverride ?? await runtimeSemanticModels();
   let sql: string;
   try {
     sql = buildTransformSql(input, models);
@@ -1132,9 +1134,9 @@ FROM d JOIN c ON c.ad_channel = d.ad_channel AND c.platform = d.platform
 ORDER BY d.actual_spend DESC`;
 }
 
-export async function runJoinOp(input: z.infer<typeof JoinInput>): Promise<OperatorRunResult> {
+export async function runJoinOp(input: z.infer<typeof JoinInput>, modelsOverride?: SemanticModelDef[]): Promise<OperatorRunResult> {
   const start = Date.now();
-  const models = await runtimeSemanticModels();
+  const models = modelsOverride ?? await runtimeSemanticModels();
   let sql: string;
   try {
     sql = buildJoinSql(input, models);

@@ -5,9 +5,9 @@
  * meta → phase → step → tool_call/tool_result → table/chart → chunk → done
  */
 
-import type { ApiQueryMode } from "@/lib/agent-events";
+import type { ApiQueryMode, ApiDirectMode } from "@/lib/agent-events";
 
-export type { ApiQueryMode };
+export type { ApiQueryMode, ApiDirectMode };
 
 /** 图表规格（Agent 生成 → 前端 Recharts 渲染） */
 export interface ChartSpec {
@@ -65,7 +65,7 @@ export type EventSink = (event: AgentEvent) => void;
 export interface AgentRunContext {
   questionId: string;
   question: string;
-  /** 本轮取数方式：none 走默认链路；google_ads / adjust 只直查对应官方 API */
+  /** 本轮取数方式：none 走默认链路；google_ads 只直查 Google Ads 官方 API */
   apiMode: ApiQueryMode;
   /** 历史对话（多轮追问） */
   history: Array<{ role: "user" | "assistant"; content: string }>;

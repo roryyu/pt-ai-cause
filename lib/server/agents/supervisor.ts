@@ -4,7 +4,8 @@ import type { AgentEvent, AgentRunContext, ApiQueryMode } from "./events";
 import { createRunContext, nextStepId } from "./events";
 import { runDataAnalystWorker, runResearchWorker } from "./workers";
 import { extractCitationNos, renumberCitations, remapCitationText } from "@/lib/server/research-graph/review";
-import { ROUTING_PROMPT, DIRECT_ANSWER_PROMPT, CRITIC_PROMPT, SYNTHESIZER_PROMPT, currentTimeContextBlock, apiDirectSynthesizerBlock } from "./prompts";
+import { ROUTING_PROMPT, DIRECT_ANSWER_PROMPT, CRITIC_PROMPT, SYNTHESIZER_PROMPT, currentTimeContextBlock, apiDirectSynthesizerBlock, API_DIRECT_LABELS } from "./prompts";
+import { API_QUERY_MODE_LABELS } from "@/lib/agent-events";
 import { extractStructuredRows } from "./structured-output";
 import type { ResponseSchemaSpec } from "./response-schema";
 
@@ -70,7 +71,7 @@ async function supervisorNode(state: WorkflowStateType): Promise<Partial<Workflo
   // 用户已显式指定直查某个 API：取数方式确定，跳过 LLM 路由（避免被判成 direct/research 而绕过直查）
   if (ctx.apiMode !== "none") {
     route = "data_analysis";
-    reason = `用户选择「${ctx.apiMode === "google_ads" ? "使用Google Ads Api" : "使用Adjust Api"}」，直查该 API`;
+    reason = `用户选择「${API_QUERY_MODE_LABELS[ctx.apiMode]}」，直查该 API`;
     ctx.route = route;
     ctx.sink({
       type: "step", stepId, agent: "supervisor",
@@ -153,7 +154,7 @@ async function dataAnalystNode(state: WorkflowStateType): Promise<Partial<Workfl
     type: "phase", phase: "data_analysis",
     label: ctx.apiMode === "none"
       ? "数据分析（NL2SQL + 可视化）"
-      : `数据分析（${ctx.apiMode === "google_ads" ? "Google Ads" : "Adjust"} API 直查）`,
+      : `数据分析（${API_DIRECT_LABELS[ctx.apiMode]} API 直查）`,
   });
   const summary = await runDataAnalystWorker(ctx);
   return { dataSummary: summary };
@@ -346,7 +347,7 @@ function getWorkflow() {
 export interface RunWorkflowOptions {
   questionId: string;
   question: string;
-  /** 取数方式：缺省 none（默认链路）；google_ads / adjust 为只直查对应官方 API */
+  /** 取数方式：缺省 none（默认链路）；google_ads 为只直查 Google Ads 官方 API */
   apiMode?: ApiQueryMode;
   history?: Array<{ role: "user" | "assistant"; content: string }>;
   sink: (event: AgentEvent) => void;

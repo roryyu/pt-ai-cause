@@ -82,7 +82,7 @@ export function AskClient({ initialQuestionId }: { initialQuestionId?: string })
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [input, setInput] = useState("");
-  /** 本轮取数方式：none 保持默认链路；google_ads / adjust 只直查对应官方 API */
+  /** 本轮取数方式：none 保持默认链路；google_ads 只直查 Google Ads 官方 API */
   const [apiMode, setApiMode] = useState<ApiQueryMode>("none");
   const [error, setError] = useState("");
   const [currentQuestionId, setCurrentQuestionId] = useState<string | null>(null);
@@ -514,7 +514,7 @@ export function AskClient({ initialQuestionId }: { initialQuestionId?: string })
 
         {/* 输入区 */}
         <div className="border-t px-4 py-3" style={{ borderColor: "var(--line)" }}>
-          {/* 取数方式：默认走既有链路；选 Google Ads / Adjust 时本轮只直查对应官方 API */}
+          {/* 取数方式：默认走既有链路；选 Google Ads 时本轮只直查 Google Ads 官方 API */}
           <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1">
             <label
               htmlFor="ask-api-mode"
@@ -541,7 +541,6 @@ export function AskClient({ initialQuestionId }: { initialQuestionId?: string })
               >
                 <option value="none">{API_QUERY_MODE_LABELS.none}</option>
                 <option value="google_ads">{API_QUERY_MODE_LABELS.google_ads}</option>
-                <option value="adjust">{API_QUERY_MODE_LABELS.adjust}</option>
               </select>
               <ChevronDown
                 size={12}
@@ -551,7 +550,7 @@ export function AskClient({ initialQuestionId }: { initialQuestionId?: string })
             </div>
             {apiMode !== "none" && (
               <span className="text-xs" style={{ color: "var(--muted)" }}>
-                本轮仅直查 {apiMode === "google_ads" ? "Google Ads" : "Adjust"} API，不查本地表与其他来源
+                本轮仅直查 Google Ads API，不查本地表与其他来源
               </span>
             )}
           </div>

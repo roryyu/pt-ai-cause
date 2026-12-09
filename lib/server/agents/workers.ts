@@ -4,19 +4,18 @@ import type { StructuredToolInterface } from "@langchain/core/tools";
 import { getChatModel } from "@/lib/server/model-gateway";
 import { env } from "@/lib/env";
 import { listDataSources, type ResolvedDataSource } from "@/lib/server/connectors/datasources";
-import { isAdjustEndpoint } from "@/lib/server/connectors/api-cache";
 import {
   createRunOperatorTool, createSqlQueryTool, createInspectSchemaTool, createShowTableTool, createGenerateChartTool,
   createWebSearchTool, createFetchPageTool, createRecordFindingTool,
-  createApiSourceTool, createMcpSourceTool, externalSourcesSummary,
+  createApiSourceTool, createMcpSourceTool, externalSourcesSummary, isAdjustSource,
   runtimeRunOperatorToolDescription, runtimeTablesHint, localSyncedModelExists,
 } from "./tools";
-import type { AgentRunContext } from "./events";
+import type { AgentRunContext, ApiDirectMode } from "./events";
 import { nextStepId } from "./events";
 import {
   buildDataAnalystPrompt, buildApiDirectAnalystPrompt, RESEARCHER_PROMPT,
   dataAnalystExternalSourcesBlock, researchExternalSourcesBlock, critiqueFeedbackBlock,
-  currentTimeContextBlock,
+  currentTimeContextBlock, API_DIRECT_LABELS,
 } from "./prompts";
 
 /**
@@ -73,15 +72,15 @@ export async function runDataAnalystWorker(ctx: AgentRunContext): Promise<string
     runtimeTablesHint(),
     localSyncedModelExists(),
   ]);
-  // Google Ads / Adjust 源已切本地落地表：不再装配进 query_api_source（工具内部也会过滤，双重保险）
-  const apiSources = externalSources.filter((s) => s.type === "api" && s.apiConfig?.protocol !== "google_ads" && !isAdjustEndpoint(s.apiConfig?.endpoint ?? ""));
+  // Google Ads 源已切本地落地表：不再装配进 query_api_source（工具内部也会过滤，双重保险）
+  const apiSources = externalSources.filter((s) => s.type === "api" && s.apiConfig?.protocol !== "google_ads");
 
   const tools: StructuredToolInterface[] = [
     createRunOperatorTool(ctx, operatorDescription),
     createShowTableTool(ctx),
     createGenerateChartTool(ctx),
   ];
-  // 本地 SQL 通路开关（ASK_LOCAL_SQL_ENABLED）：关闭时仅对已同步落地白名单表（Google Ads / Adjust）
+  // 本地 SQL 通路开关（ASK_LOCAL_SQL_ENABLED）：关闭时仅对已同步落地白名单表（Google Ads）
   // 装配受限 sql_query/inspect_schema（工具内部按 env 拦截非白名单表）；其余本地表仍不可查
   if (env.ASK_LOCAL_SQL_ENABLED || localSynced) {
     tools.push(createSqlQueryTool(ctx), createInspectSchemaTool(ctx));
@@ -132,7 +131,7 @@ export async function runDataAnalystWorker(ctx: AgentRunContext): Promise<string
   }
 }
 
-// ─── API 直查 Worker（Google Ads / Adjust，用户显式选择） ──────────────────────
+// ─── API 直查 Worker（Google Ads，用户显式选择） ───────────────────────────────
 
 /**
  * 只直查指定官方 API 的数据分析 Worker。
@@ -140,19 +139,16 @@ export async function runDataAnalystWorker(ctx: AgentRunContext): Promise<string
  * query_api_source 只放行目标源（direct 模式），提示词换用该 API 的协议模板指引。
  */
 async function runApiDirectAnalyst(
-  ctx: AgentRunContext, stepId: string, mode: "google_ads" | "adjust",
+  ctx: AgentRunContext, stepId: string, mode: ApiDirectMode,
 ): Promise<string> {
-  const label = mode === "google_ads" ? "Google Ads" : "Adjust";
+  const label = API_DIRECT_LABELS[mode];
   const externalSources = await loadExternalSources();
-  const targetSources = externalSources.filter((s) =>
-    s.type === "api" && s.apiConfig
-    && (mode === "google_ads" ? s.apiConfig.protocol === "google_ads" : isAdjustEndpoint(s.apiConfig.endpoint)),
-  );
+  const targetSources = externalSources.filter((s) => s.type === "api" && s.apiConfig?.protocol === mode);
 
   if (targetSources.length === 0) {
     const detail = `未找到已启用的 ${label} API 数据源，本轮无法直查`;
     ctx.sink({ type: "step", stepId, agent: "data_analyst", label: `${label} API 直查不可用`, status: "error", detail });
-    return `${detail}。请先在「数据源」中注册并启用 ${label} API 数据源（${mode === "google_ads" ? "protocol=google_ads，服务端 ADC 凭证" : "Adjust Reports Service endpoint + API Token"}）后重试；本轮不使用本地表或其他来源替代。`;
+    return `${detail}。请先在「数据源」中注册并启用 ${label} API 数据源（protocol=${mode}，服务端 ADC 凭证）后重试；本轮不使用本地表或其他来源替代。`;
   }
 
   const tools: StructuredToolInterface[] = [
@@ -204,9 +200,9 @@ export async function runResearchWorker(ctx: AgentRunContext, critiqueIssues: st
     status: "running",
   });
 
-  // 已注册的外部数据源（api / mcp）：存在时动态扩展工具集与提示词；Google Ads / Adjust 已切本地表，不进 API 直查工具
+  // 已注册的外部数据源（api / mcp）：存在时动态扩展工具集与提示词；Google Ads 已切本地表，不进 API 直查工具
   const externalSources = await loadExternalSources();
-  const apiSources = externalSources.filter((s) => s.type === "api" && s.apiConfig?.protocol !== "google_ads" && !isAdjustEndpoint(s.apiConfig?.endpoint ?? ""));
+  const apiSources = externalSources.filter((s) => s.type === "api" && s.apiConfig?.protocol !== "google_ads");
   const mcpSources = externalSources.filter((s) => s.type === "mcp");
 
   const tools: StructuredToolInterface[] = [
@@ -284,12 +280,12 @@ export async function runResearchWorker(ctx: AgentRunContext, critiqueIssues: st
 
 // ─── 辅助 ─────────────────────────────────────────────────────────────────────
 
-/** 加载可用的自定义外部数据源（api / mcp，仅 active）；失败时降级为空列表 */
+/** 加载可用的自定义外部数据源（api / mcp，仅 active；Adjust 源不在 /ask 查询范围内，一律剔除）；失败时降级为空列表 */
 async function loadExternalSources(): Promise<ResolvedDataSource[]> {
   try {
     const sources = await listDataSources();
     return sources.filter(
-      (s) => !s.builtin && s.status === "active" && (s.type === "api" || s.type === "mcp"),
+      (s) => !s.builtin && s.status === "active" && (s.type === "api" || s.type === "mcp") && !isAdjustSource(s),
     );
   } catch (error) {
     console.warn("[workers] 加载外部数据源失败，本次不启用：", error instanceof Error ? error.message : error);
