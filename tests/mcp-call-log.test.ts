@@ -83,3 +83,16 @@ describe("withCallLog 日志故障不阻断业务", () => {
     await expect(withCallLog("ask", { question: "q" }, async () => { throw failure; })).rejects.toBe(failure);
   });
 });
+describe("withCallLog 输出瘦身", () => {
+  it("googleAdsDetail 明细行不入日志，分页与计数保留；调用方拿到的结果不受影响", async () => {
+    const rows = Array.from({ length: 3 }, (_, i) => ({ stat_date: "2026-12-01", clicks: i }));
+    const result = {
+      questionId: "question_3", answer: "共 5 行明细",
+      googleAdsDetail: { table: "keyword", rows, totalRows: 5, returnedRows: 3, nextOffset: 3 },
+    };
+    const returned = await withCallLog("ask", { question: "关键词明细" }, async () => result);
+    expect(returned.googleAdsDetail.rows).toHaveLength(3);
+    const update = mocks.prisma.mcpCallLog.update.mock.calls[0]?.[0] as { data: { output: { googleAdsDetail: Record<string, unknown> } } };
+    expect(update.data.output.googleAdsDetail).toEqual({ table: "keyword", totalRows: 5, returnedRows: 3, nextOffset: 3, rowsOmitted: true });
+  });
+});

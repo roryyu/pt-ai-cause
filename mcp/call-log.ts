@@ -7,6 +7,7 @@ import { newId } from "@/lib/server/ids";
  * 口径：
  * - 执行前先落 running 行（进程中途崩溃也能看到未完成的调用），结束后回写 completed/failed；
  * - 成功时 output 存最终返回 payload，并提取 questionId 关联平台问答历史；
+ *   Google Ads 明细直查（googleAdsDetail）的明细行不入日志（单页可达 2000 行 / 约 1 MB），只留分页与计数；
  * - 失败时 error 存错误信息，异常原样向上抛（MCP 层照常转 isError 结果）；
  * - 日志写入失败只打 stderr，绝不阻断业务调用。
  *
@@ -18,6 +19,18 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
 
 /** Prisma Json 字段要求纯 JSON 值 */
 const toJson = (value: unknown): object => JSON.parse(JSON.stringify(value ?? {})) as object;
+
+/** 日志用输出：去掉 googleAdsDetail.rows（调用方已拿到；保留 returnedRows / totalRows / nextOffset 供排障） */
+export function logOutputOf(result: unknown): object {
+  const output = toJson(result) as Record<string, unknown>;
+  const detail = output.googleAdsDetail;
+  if (detail && typeof detail === "object" && "rows" in detail) {
+    const trimmed: Record<string, unknown> = { ...detail, rowsOmitted: true };
+    delete trimmed.rows;
+    output.googleAdsDetail = trimmed;
+  }
+  return output;
+}
 
 export async function withCallLog<T extends { questionId?: string }>(
   tool: string,
@@ -37,7 +50,7 @@ export async function withCallLog<T extends { questionId?: string }>(
         where: { id },
         data: {
           status: "completed",
-          output: toJson(result),
+          output: logOutputOf(result),
           questionId: result.questionId ?? null,
           elapsedMs: Date.now() - startedAt,
           completedAt: new Date(),
