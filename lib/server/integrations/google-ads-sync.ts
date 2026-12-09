@@ -34,8 +34,7 @@
  *    迁移 20261208100000_google_ads_searchkey_metrics）；最后拉 Campaign 目标 CPA
  *    （FROM campaign 的 metrics.average_target_cpa_micros → data.google_ads_daily_campaign_tcpa_metrics，
  *    迁移 20261208110000_google_ads_campaign_tcpa_metrics）。options.tables 可只同步部分表（回补省配额）
- * 5. 挂载语义模型「Google Ads 投放日指标」（cause.semantic_models）
- * 6. 补录 Google Ads 口径指标定义（cause.metrics，ON CONFLICT 幂等）
+ * 5. 挂载 Google Ads 语义层（6 个语义模型 + 口径指标定义，见 google-ads-semantic.ts，幂等）
  *
  * 依赖：.env GOOGLE_APPLICATION_CREDENTIALS（服务端 ADC，与连接器共用）+ DATABASE_URL；
  *       账户 ID 来自 cause.data_sources 的 Google Ads 源 config，不另设环境变量。
@@ -49,9 +48,8 @@ import { GoogleAdsCustomerIdSchema, googleAdsError } from "@/lib/server/connecto
 import { CATEGORY_LABELS } from "@/lib/server/connectors/google-ads-conversion-info";
 
 const API_ROOT = "https://googleads.googleapis.com/v26";
-const MODEL_ID = "semantic_model_google_ads_daily";
-const TABLE = "data.google_ads_daily_metrics";
-const EVENT_TABLE = "data.google_ads_daily_event_metrics";
+export const TABLE = "data.google_ads_daily_metrics";
+export const EVENT_TABLE = "data.google_ads_daily_event_metrics";
 /** 单页查询超时（日报查询实测数秒，留足余量） */
 const REQUEST_TIMEOUT_MS = 60_000;
 const MAX_RETRIES = 3;
@@ -1127,78 +1125,12 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     accountResults.push({ customerId: account.id, customerName: account.name, currencyCode: account.currencyCode, timeZone: account.timeZone, upserted: accountUpserted, eventUpserted: accountEventUpserted, keywordUpserted: accountKeywordUpserted, assetUpserted: accountAssetUpserted, searchkeyUpserted: accountSearchkeyUpserted, tcpaUpserted: accountTcpaUpserted, failedDays: accountFailed });
   }
 
-  // ─── 5. 语义模型挂载（先删后插，幂等） ─────────────────────────────────────
-  log("→ 挂载语义模型「Google Ads 投放日指标」（cause.semantic_models）...");
-  const fields = {
-    description:
-      "Google Ads 真实投放数据：日×客户账户×Campaign 粒度（每天每个 Campaign 一条）的花费/转化/互动/视频/" +
-      "可见性/无效点击/份额指标，由同步任务（scripts/sync-google-ads-data.ts 或 POST /api/v1/syncs/google-ads）" +
-      `覆盖经理账户下全部启用投放客户账号，「昨日」按各账户时区（time_zone 列）；金额为账户币种（currency_code 列），rate/share 为 0~1 比例，无指标日由 Google 省略`,
-    timeColumn: "stat_date",
-    metrics: GOOGLE_ADS_METRICS,
-    dimensions: [
-      { id: "campaign_id", name: "Campaign ID", column: "campaign_id", description: "Google Ads Campaign ID" },
-      { id: "campaign_name", name: "Campaign 名称", column: "campaign_name", description: "广告系列名称" },
-      { id: "campaign_status", name: "Campaign 状态", column: "campaign_status", description: "ENABLED/PAUSED/REMOVED" },
-      { id: "advertising_channel_type", name: "投放渠道类型", column: "advertising_channel_type", description: "SEARCH/DISPLAY/MULTI_CHANNEL 等" },
-      { id: "advertising_channel_sub_type", name: "投放渠道子类型", column: "advertising_channel_sub_type", description: "APP_CAMPAIGN/SHOPPING 等（无子类型为空串）" },
-      { id: "bidding_strategy_type", name: "出价策略类型", column: "bidding_strategy_type", description: "TARGET_CPA/TARGET_ROAS/MAXIMIZE_CONVERSIONS 等" },
-      { id: "time_zone", name: "账户时区", column: "time_zone", description: "stat_date 的报表时区（如 Asia/Shanghai）" },
-      { id: "campaign_start_date_time", name: "Campaign 开始时间", column: "campaign_start_date_time", description: "广告系列开始时间（文本快照）" },
-      { id: "campaign_end_date_time", name: "Campaign 结束时间", column: "campaign_end_date_time", description: "广告系列结束时间（文本快照，未设置为空串）" },
-      { id: "customer_id", name: "客户账户 ID", column: "customer_id", description: "Google Ads 客户账户 ID（10 位）" },
-      { id: "customer_name", name: "客户账户名", column: "customer_name", description: "投放账户名称" },
-      { id: "currency_code", name: "账户币种", column: "currency_code", description: "账户结算币种（ISO 4217，如 USD）" },
-      { id: "stat_date", name: "日期", column: "stat_date", description: "统计日期（按各账户时区，见 time_zone 列）" },
-    ],
-  };
-  await prisma.$executeRawUnsafe("DELETE FROM cause.semantic_models WHERE id = $1", MODEL_ID);
-  await prisma.$executeRawUnsafe(
-    `INSERT INTO cause.semantic_models(id, name, data_source_id, table_ref, fields, created_at, updated_at)
-     VALUES ($1, 'Google Ads 投放日指标', $3, '${TABLE}', $2::jsonb, now(), now())`,
-    MODEL_ID, JSON.stringify(fields), sources[0]?.id ?? null,
-  );
+  // ─── 5. 语义层挂载（日报表 + 5 张明细表的语义模型与口径指标，幂等） ──────────
+  // 动态导入：google-ads-semantic 依赖本模块的列规格常量，静态导入会形成循环依赖
+  const { mountGoogleAdsSemanticLayer } = await import("./google-ads-semantic");
+  await mountGoogleAdsSemanticLayer({ dataSourceId: sources[0]?.id ?? null, onLog: log });
 
-  // ─── 6. 指标口径补录（幂等；派生率以 formula 登记目录，实际经多指标语义查询从基列计算） ──
-  log("→ 补录 Google Ads 口径指标定义（cause.metrics）...");
-  await prisma.$executeRawUnsafe(
-    "INSERT INTO cause.users(id, email, name, role) VALUES ('user_dev_default', 'dev@example.com', '开发用户', 'admin') ON CONFLICT (id) DO NOTHING",
-  );
-  const metrics: Array<[string, string, string, string, string]> = [
-    ["metric_gads_impressions", "Google Ads 展示量", "广告展示数", "SUM(impressions)", "次"],
-    ["metric_gads_clicks", "Google Ads 点击量", "广告点击数", "SUM(clicks)", "次"],
-    ["metric_gads_cost", "Google Ads 广告花费", "账户币种花费（币种见 currency_code 列）", "SUM(cost)", "账户币种"],
-    ["metric_gads_conversions", "Google Ads 转化数", "计入「转化」列的转化数（回传有延迟）", "SUM(conversions)", "次"],
-    ["metric_gads_all_conversions", "Google Ads 全部转化数", "全部转化（含未计入「转化」列的动作）", "SUM(all_conversions)", "次"],
-    ["metric_gads_conversions_value", "Google Ads 转化价值", "计入「转化」列的转化价值", "SUM(conversions_value)", "账户币种"],
-    ["metric_gads_video_views", "Google Ads 视频观看数", "TrueView 视频观看数", "SUM(video_trueview_views)", "次"],
-    ["metric_gads_invalid_clicks", "Google Ads 无效点击", "Google 判定的无效点击数", "SUM(invalid_clicks)", "次"],
-    // 派生率目录（formula 仅供口径参考，不被执行）
-    ["metric_gads_ctr", "Google Ads CTR", "点击率 = 点击 / 展示", "clicks / impressions", "%"],
-    ["metric_gads_cpc", "Google Ads 平均CPC", "平均每次点击费用 = 花费 / 点击", "cost / clicks", "账户币种"],
-    ["metric_gads_cpm", "Google Ads 平均CPM", "千次展示费用 = 花费 / 展示 × 1000", "cost / impressions * 1000", "账户币种"],
-    ["metric_gads_cvr", "Google Ads 转化率（CVR）", "转化 / 点击", "conversions / clicks", "%"],
-    // CPA 锚定「转化」列（Google 官方口径，见 support.google.com/google-ads/answer/13278730）；
-    // 旧 metric_gads_cost_per_conversion 同公式冗余，已并入本条（下方 cleanup 删除旧 id）
-    ["metric_gads_cpa", "Google Ads CPA（单次转化成本）", "花费 / 转化", "cost / conversions", "账户币种"],
-    ["metric_gads_roas", "Google Ads ROAS", "转化价值 / 花费", "conversions_value / cost", "倍"],
-    ["metric_gads_invalid_click_rate", "Google Ads 无效点击率", "无效点击 / 点击", "invalid_clicks / clicks", "%"],
-  ];
-  for (const [id, name, desc, formula, unit] of metrics) {
-    await prisma.$executeRawUnsafe(
-      `INSERT INTO cause.metrics(id, name, description, formula, unit, owner_id, status, version, updated_at)
-       VALUES ($1,$2,$3,$4,$5,'user_dev_default','published',1, now())
-       ON CONFLICT (id) DO UPDATE SET name=$2, description=$3, formula=$4, unit=$5, updated_at=now()`,
-      id, name, desc, formula, unit,
-    );
-  }
-  // 旧 id 与 metric_gads_cpa 同公式（cost/conversions），已并入 CPA 条目，删除冗余；
-  // S2S 事件列口径已迁至事件表 data.google_ads_daily_event_metrics，相关目录条目一并清理
-  await prisma.$executeRawUnsafe(
-    `DELETE FROM cause.metrics WHERE id IN ('metric_gads_cost_per_conversion', 'metric_gads_firstdeposit_s2s', 'metric_gads_register_s2s', 'metric_gads_cost_per_register', 'metric_gads_cost_per_firstdeposit', 'metric_gads_register_to_firstdeposit')`,
-  );
-
-  // ─── 7. 验证 ──────────────────────────────────────────────────────────────
+  // ─── 6. 验证 ──────────────────────────────────────────────────────────────
   log("→ 验证同步结果 ...");
   const [totals] = await prisma.$queryRawUnsafe<Array<{ days: number; rows: bigint; campaigns: bigint; clicks: bigint; cost: number; conversions: number }>>(`
     SELECT COUNT(DISTINCT stat_date) AS days, COUNT(*) AS rows, COUNT(DISTINCT campaign_id) AS campaigns,

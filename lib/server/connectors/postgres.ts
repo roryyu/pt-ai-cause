@@ -255,12 +255,13 @@ export async function executeReadOnlyQuery(
   const client = await pool.connect();
   const start = Date.now();
   try {
-    // 超时 + 行数硬限制 + 只读事务
+    // 超时 + 行数硬限制 + 只读事务。SET LOCAL 只在事务内生效，必须先 BEGIN 再设置，
+    // 否则 statement_timeout 与 search_path 均被忽略（裸表名查不到、超时不生效）
+    await client.query("BEGIN READ ONLY");
     await client.query(`SET LOCAL statement_timeout = ${timeoutMs}`);
     if (options?.schema) {
       await client.query(`SET LOCAL search_path = ${JSON.stringify(options.schema)}, public`);
     }
-    await client.query("BEGIN READ ONLY");
     const result = await client.query(`${sql}`, []);
     await client.query("COMMIT");
 

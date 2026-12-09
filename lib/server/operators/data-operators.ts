@@ -297,12 +297,22 @@ const DATE_INPUT = z.string().regex(DATE_REGEX);
 // LLM 只用语义 key 指定指标/维度，算子据 entry.dataSourceId 自动选择物理执行路径，
 // 永不暴露 sourceId / 上游 slug / 物理字段名——从源头消除指标维度混乱。
 
+/** Google Ads 同步落地表（data schema 小写裸表名）：日报表 + 事件/关键词/素材/搜索词/tCPA 明细表 */
+export const GOOGLE_ADS_LOCAL_TABLES = [
+  "google_ads_daily_metrics",
+  "google_ads_daily_event_metrics",
+  "google_ads_daily_keyword_metrics",
+  "google_ads_daily_asset_metrics",
+  "google_ads_daily_searchkey_metrics",
+  "google_ads_daily_campaign_tcpa_metrics",
+] as const;
+
 /**
  * 已同步落地的本地表白名单（data schema，小写裸表名）：
  * 这些表由定时同步任务持续入库，取数一律本地 SQL，即使本地 SQL 总开关
  * （ASK_LOCAL_SQL_ENABLED）关闭也豁免放行；不走 API 直查分流。
  */
-export const LOCAL_SYNCED_TABLES = new Set(["google_ads_daily_metrics", "adjust_daily_metrics"]);
+export const LOCAL_SYNCED_TABLES = new Set<string>([...GOOGLE_ADS_LOCAL_TABLES, "adjust_daily_metrics"]);
 
 /** 解析指标所属数据源：API 源返回其配置（走 cachedRestRequest 本地缓存+直查），PG/内置源返回 null（走本地 SQL）。
  * Google Ads / Adjust 源例外：数据已同步落地 data.google_ads_daily_metrics / data.adjust_daily_metrics，

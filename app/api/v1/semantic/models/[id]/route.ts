@@ -89,6 +89,8 @@ export async function PUT(
           timeColumn: input.timeColumn ?? fields.timeColumn,
           metrics,
           dimensions,
+          // 关联关系由初始化脚本维护，界面编辑保留原值
+          ...(fields.relations ? { relations: fields.relations } : {}),
         } satisfies SemanticFieldsPayload as unknown as Prisma.InputJsonValue,
       },
     });

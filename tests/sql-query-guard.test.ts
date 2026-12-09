@@ -43,7 +43,7 @@ vi.mock("@/lib/server/connectors/deadline", () => ({
   API_QUERY_TIMEOUT_MS: 30000,
 }));
 
-import { createSqlQueryTool, createInspectSchemaTool } from "@/lib/server/agents/tools";
+import { createSqlQueryTool, createInspectSchemaTool, largeTableOperatorViolation, largeTableSqlViolation } from "@/lib/server/agents/tools";
 import { createRunContext } from "@/lib/server/agents/events";
 import { executeReadOnlyQuery, introspectSchema } from "@/lib/server/connectors/postgres";
 
@@ -168,5 +168,88 @@ describe("sql_query 受限模式（ASK_LOCAL_SQL_ENABLED=false，仅白名单表
     expect(denied.error).toContain("不可查询");
     const allowed = JSON.parse(await createInspectSchemaTool(ctx).invoke({ table: "google_ads_daily_metrics" }) as string);
     expect(allowed.table).toBe("google_ads_daily_metrics");
+  });
+});
+describe("Google Ads 明细表（受限模式白名单）", () => {
+  const DETAIL_TABLES = [
+    "google_ads_daily_event_metrics",
+    "google_ads_daily_keyword_metrics",
+    "google_ads_daily_asset_metrics",
+    "google_ads_daily_campaign_tcpa_metrics",
+  ];
+
+  beforeEach(() => {
+    envMock.ASK_LOCAL_SQL_ENABLED = false;
+    introspectMock.mockResolvedValue(
+      [...DETAIL_TABLES, "google_ads_daily_metrics", "google_ads_daily_searchkey_metrics", "adjust_daily_metrics", "channel_daily_metrics"]
+        .map((table) => ({ table, columns: [{ name: "cost", dataType: "numeric" }] })) as never,
+    );
+  });
+
+  it.each(DETAIL_TABLES)("%s 放行（总开关关闭时仍可查询）", async (table) => {
+    const out = JSON.parse(await createSqlQueryTool(makeCtx()).invoke({ sql: `SELECT SUM(cost) FROM data.${table}` }) as string);
+    expect(out.error).toBeUndefined();
+    expect(queryMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("tCPA 表 JOIN 日报表放行（两张均为白名单表）", async () => {
+    const out = JSON.parse(await createSqlQueryTool(makeCtx()).invoke({
+      sql: "SELECT t.campaign_name, SUM(t.cost)/NULLIF(SUM(t.conversions),0) AS cpa FROM data.google_ads_daily_campaign_tcpa_metrics t JOIN data.google_ads_daily_metrics d USING (stat_date, customer_id, campaign_id) GROUP BY 1",
+    }) as string);
+    expect(out.error).toBeUndefined();
+  });
+
+  it("inspect_schema 可见全部 6 张 Google Ads 表，不含 Adjust/其他表", async () => {
+    const overview = JSON.parse(await createInspectSchemaTool(makeCtx()).invoke({}) as string);
+    expect(overview.map((t: { table: string }) => t.table).sort()).toEqual(
+      [...DETAIL_TABLES, "google_ads_daily_metrics", "google_ads_daily_searchkey_metrics"].sort(),
+    );
+  });
+
+  it("搜索词大表：缺日期/聚合/LIMIT 一律拒绝且不执行", async () => {
+    for (const sql of [
+      "SELECT search_term, SUM(clicks) FROM data.google_ads_daily_searchkey_metrics GROUP BY 1 LIMIT 10",
+      "SELECT search_term, clicks FROM data.google_ads_daily_searchkey_metrics WHERE stat_date = '2026-12-01' LIMIT 10",
+      "SELECT search_term, SUM(clicks) FROM data.google_ads_daily_searchkey_metrics WHERE stat_date >= '2026-12-01' GROUP BY 1",
+      "SELECT search_term, SUM(clicks) FROM data.google_ads_daily_searchkey_metrics WHERE stat_date >= '2026-12-01' GROUP BY 1 LIMIT 5000",
+    ]) {
+      const out = JSON.parse(await createSqlQueryTool(makeCtx()).invoke({ sql }) as string);
+      expect(out.error, sql).toContain("百万行级大表");
+    }
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("搜索词大表：限定日期 + 聚合 + LIMIT 放行", async () => {
+    const out = JSON.parse(await createSqlQueryTool(makeCtx()).invoke({
+      sql: "SELECT search_term, SUM(clicks) AS clicks FROM data.google_ads_daily_searchkey_metrics WHERE stat_date BETWEEN '2026-12-01' AND '2026-12-07' GROUP BY 1 ORDER BY 2 DESC LIMIT 50",
+    }) as string);
+    expect(out.error).toBeUndefined();
+    expect(queryMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("largeTableOperatorViolation（搜索词大表算子须传 from/to）", () => {
+  const SEARCHKEY_MODEL = {
+    id: "semantic_model_google_ads_searchkey", name: "Google Ads 搜索词日指标", schema: "data",
+    table: "google_ads_daily_searchkey_metrics", timeColumn: "stat_date", description: "",
+    metrics: [{ id: "searchkey_clicks", name: "点击量", column: "clicks", agg: "sum" as const, description: "" }],
+    dimensions: [{ id: "search_term", name: "搜索词", column: "search_term", description: "" }],
+  };
+  const KEYWORD_MODEL = { ...SEARCHKEY_MODEL, id: "m_kw", table: "google_ads_daily_keyword_metrics", metrics: [{ ...SEARCHKEY_MODEL.metrics[0]!, id: "kw_clicks" }] };
+  const models = [SEARCHKEY_MODEL, KEYWORD_MODEL];
+
+  it("大表缺 from 或 to 时拒绝（aggregate / filter）", () => {
+    expect(largeTableOperatorViolation("aggregate", { metric: "searchkey_clicks", groupBy: "search_term", from: "2026-12-01" }, models)).toContain("from 与 to");
+    expect(largeTableOperatorViolation("filter", { model: SEARCHKEY_MODEL.id }, models)).toContain("from 与 to");
+  });
+
+  it("大表传齐日期、或非大表模型、或指标无法解析时放行", () => {
+    expect(largeTableOperatorViolation("timeseries", { metric: "searchkey_clicks", from: "2026-12-01", to: "2026-12-07" }, models)).toBeNull();
+    expect(largeTableOperatorViolation("aggregate", { metric: "kw_clicks", groupBy: "search_term" }, models)).toBeNull();
+    expect(largeTableOperatorViolation("aggregate", { metric: "unknown" }, models)).toBeNull();
+  });
+
+  it("largeTableSqlViolation 不涉及大表时返回 null", () => {
+    expect(largeTableSqlViolation("SELECT * FROM data.google_ads_daily_keyword_metrics")).toBeNull();
   });
 });

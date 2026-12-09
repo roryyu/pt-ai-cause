@@ -75,6 +75,17 @@ export interface DimensionField {
   apiSlug?: string;
 }
 
+/** 表间关联关系（供数据字典注入与 SQL 关联参考；算子不自动 JOIN） */
+export interface ModelRelation {
+  /** 关联目标表（schema.table） */
+  table: string;
+  /** 等值关联列（两表同名列，按顺序 AND 连接） */
+  on: string[];
+  /** 本表 → 目标表的基数 */
+  type: "one_to_one" | "many_to_one" | "one_to_many";
+  description: string;
+}
+
 /** 语义模型：一张物理表的业务视图 */
 export interface SemanticModelDef {
   id: string;
@@ -87,6 +98,8 @@ export interface SemanticModelDef {
   description: string;
   /** 关联数据源 ID：DB 自定义模型指向其来源（如 Adjust API 源）；种子模型为空表示内置经营库 */
   dataSourceId?: string | null;
+  /** 与其他表的关联关系（可选） */
+  relations?: ModelRelation[];
 }
 
 /**

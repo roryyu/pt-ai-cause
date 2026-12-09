@@ -11,6 +11,7 @@ import { displayEndpoint, listDataSources, type ResolvedDataSource } from "@/lib
 import { runOperator } from "@/lib/server/operators/registry";
 import {
   operatorMetricCatalogSummary, operatorDimensionCatalogSummary, runtimeSemanticModels, LOCAL_SYNCED_TABLES,
+  resolveMetricEntry,
 } from "@/lib/server/operators/data-operators";
 import { env } from "@/lib/env";
 import { DEMO_SEMANTIC_MODELS, semanticContextSummary, type SemanticModelDef } from "@/lib/server/semantic/semantic-query";
@@ -51,6 +52,59 @@ export function excludeAdjustModels(
   const adjustSourceIds = new Set(sources.filter(isAdjustSource).map((s) => s.id));
   return models.filter((m) =>
     !ASK_EXCLUDED_TABLES.has(m.table.toLowerCase()) && !(m.dataSourceId && adjustSourceIds.has(m.dataSourceId)));
+}
+
+/** sql_query 描述中的 Google Ads 落地表速览（完整列用 inspect_schema 确认） */
+const GOOGLE_ADS_SQL_TABLES_HINT = [
+  "google_ads_daily_metrics(Google Ads 投放日指标，日×账户×Campaign；stat_date,customer_id,customer_name,campaign_id,campaign_name,campaign_status,currency_code,impressions,clicks,cost,conversions,all_conversions 等)",
+  "google_ads_daily_event_metrics(转化事件，日×账户×Campaign×转化动作；stat_date,customer_id,campaign_id,action,action_name,action_aliasname,conversions,all_conversions)",
+  "google_ads_daily_keyword_metrics(关键词，日×账户×Campaign×广告组×关键词；ad_group_id,criterion_id,keyword_text,match_type,criterion_status,quality_score,effective_cpc_bid,impressions,clicks,cost,conversions 等)",
+  "google_ads_daily_asset_metrics(素材，source=AD_ASSET/ASSET_GROUP/VIDEO；asset_id,asset_type,field_type,asset_text,youtube_video_id,performance_label,impressions,clicks,cost,conversions 等)",
+  "google_ads_daily_searchkey_metrics(搜索词，百万行级大表——必须 WHERE 限定 stat_date、聚合并 LIMIT≤300；source,search_term,keyword_text,criterion_id,ad_group_id,impressions,clicks,cost,conversions 等)",
+  "google_ads_daily_campaign_tcpa_metrics(Campaign 目标 CPA，仅当日设有 tCPA 的行；average_target_cpa 为当日加权平均目标，cost,conversions,cost_per_conversion；期间实际 CPA=SUM(cost)/SUM(conversions))",
+  "明细表均按 stat_date+customer_id+campaign_id 关联 google_ads_daily_metrics",
+].join("、");
+
+// ─── 大表查询护栏（Google Ads 搜索词表，百万行级） ─────────────────────────────
+
+/** 必须限定日期区间并聚合查询的大表（小写裸表名） */
+const LARGE_TABLES = new Set(["google_ads_daily_searchkey_metrics"]);
+/** 大表 SQL 的 LIMIT 上限（与 sql_query 的 maxRows 一致） */
+const LARGE_TABLE_MAX_LIMIT = 300;
+
+/**
+ * 大表 SQL 护栏（纯函数）：引用大表的 SQL 必须 ① 按 stat_date 过滤 ② 聚合（GROUP BY 或聚合函数）
+ * ③ 带 LIMIT 且不超过上限。返回违规说明，合规返回 null。
+ */
+export function largeTableSqlViolation(sql: string): string | null {
+  const table = [...LARGE_TABLES].find((t) => new RegExp(`\\b${t}\\b`, "i").test(sql));
+  if (!table) return null;
+  const rules = `查询 ${table}（百万行级大表）必须：WHERE 限定 stat_date 区间、GROUP BY/聚合函数汇总、LIMIT ≤ ${LARGE_TABLE_MAX_LIMIT}`;
+  if (!/\bstat_date\b\s*(=|>=|<=|>|<|\bbetween\b|\bin\b)/i.test(sql)) return `${rules}；缺少 stat_date 日期过滤`;
+  if (!/\bgroup\s+by\b|\b(sum|count|avg|min|max)\s*\(/i.test(sql)) return `${rules}；缺少聚合`;
+  const limits = [...sql.matchAll(/\blimit\s+(\d+)/gi)].map((m) => Number(m[1]));
+  if (limits.length === 0) return `${rules}；缺少 LIMIT`;
+  if (limits.some((n) => n > LARGE_TABLE_MAX_LIMIT)) return `${rules}；LIMIT 超过 ${LARGE_TABLE_MAX_LIMIT}`;
+  return null;
+}
+
+/**
+ * 大表算子护栏（纯函数）：作用于大表模型的 aggregate/timeseries/anomaly/filter 必须同时传 from 与 to。
+ * 返回违规说明，合规（或不涉及大表、指标/模型无法解析交由算子报错）返回 null。
+ */
+export function largeTableOperatorViolation(
+  operatorId: string, input: Record<string, unknown>, models: SemanticModelDef[],
+): string | null {
+  let table: string | undefined;
+  if (operatorId === "filter") {
+    table = models.find((m) => m.id === input.model)?.table;
+  } else if (["aggregate", "timeseries", "anomaly"].includes(operatorId) && typeof input.metric === "string") {
+    const full = resolveMetricEntry(input.metric, models).entry?.table;
+    table = full?.slice(full.indexOf(".") + 1);
+  }
+  if (!table || !LARGE_TABLES.has(table.toLowerCase())) return null;
+  if (typeof input.from === "string" && input.from && typeof input.to === "string" && input.to) return null;
+  return `${table} 为百万行级大表，算子必须同时传 from 与 to（YYYY-MM-DD）限定日期区间`;
 }
 
 /** /ask 可用的语义模型：运行时全量模型（内置 + DB 自定义）剔除 Adjust 模型 */
@@ -97,7 +151,13 @@ export function createRunOperatorTool(ctx: AgentRunContext, description?: string
       const startedAt = Date.now();
       ctx.sink({ type: "tool_call", stepId, tool: "run_operator", input });
       try {
-        const result = await runOperator(input.operatorId, input.input, { models: await askSemanticModels() });
+        const models = await askSemanticModels();
+        const violation = largeTableOperatorViolation(input.operatorId, input.input, models);
+        if (violation) {
+          ctx.sink({ type: "tool_result", stepId, tool: "run_operator", summary: "拒绝：大表未限定日期区间", elapsedMs: Date.now() - startedAt });
+          return JSON.stringify({ error: violation });
+        }
+        const result = await runOperator(input.operatorId, input.input, { models });
         if (!result.ok) {
           ctx.sink({
             type: "tool_result", stepId, tool: "run_operator",
@@ -170,6 +230,9 @@ export function createSqlQueryTool(ctx: AgentRunContext) {
         if (excluded) {
           return reject(`表 ${excluded} 不在问答查询范围内，不可查询`, `拒绝查询表 ${excluded}`);
         }
+        // 大表护栏：搜索词表须限定日期、聚合并 LIMIT（无论总开关如何）
+        const largeViolation = largeTableSqlViolation(input.sql);
+        if (largeViolation) return reject(largeViolation, "拒绝：大表查询未限定日期/聚合/LIMIT");
         // 受限模式：本地 SQL 总开关关闭时，仅放行已同步落地白名单表（Google Ads 每日指标），
         // 其他本地表与跨 schema 引用一律拦截（与算子白名单豁免同口径）
         if (!env.ASK_LOCAL_SQL_ENABLED) {
@@ -228,8 +291,8 @@ export function createSqlQueryTool(ctx: AgentRunContext) {
     {
       name: "sql_query",
       description: env.ASK_LOCAL_SQL_ENABLED
-        ? `对 PostgreSQL 数据库执行只读 SELECT 查询（search_path=data，仅限本地 BI/演示表与已同步落地表）。常用表：daily_metrics(stat_date,region,channel,gmv,orders,active_users,new_users,conversion_rate,avg_order_value)、orders(order_no,user_id,region,channel,category,product_id,amount,quantity,status,created_at)、products(name,category,price,cost)、regions(name,tier)、channel_daily_metrics(stat_date,ad_channel,platform,region,spend,impressions,clicks,downloads,registrations,fd_users,fd_amount,rd_users,rd_amount；投放渠道效果分析：ad_channel取值Meta/X/TikTok，platform取值app/web，fd=首次充钱，rd=召回再充钱)、channel_campaigns(campaign_no,ad_channel,platform,objective,campaign_name,status,start_date,daily_budget,total_spend,downloads,registrations,fd_users,rd_users)、google_ads_daily_metrics(Google Ads 投放日指标，日×客户账户×Campaign；stat_date,customer_id,customer_name,campaign_id,campaign_name,campaign_status,currency_code,impressions,clicks,cost,conversions 等)。完整表/列结构用 inspect_schema 确认。日期类 stat_date 列为 DATE 类型。仅允许单条 SELECT/WITH 语句。`
-        : `对 PostgreSQL 数据库执行只读 SELECT 查询（search_path=data）。本地 SQL 总开关已关闭，当前仅开放已同步落地表 data.google_ads_daily_metrics（由定时同步 T+1 入库）：日×客户账户×Campaign，主要列 stat_date(DATE)、customer_id/customer_name、campaign_id/campaign_name/campaign_status、currency_code、impressions/clicks/cost/cost_micros/conversions 等（完整结构用 inspect_schema）。金额为账户币种；ctr 等 rate/share 列为 0~1 比例，跨行汇总须用基列重算（如 CTR=SUM(clicks)/SUM(impressions)）。其他本地表一律不可查询；GA4 等未落地 API 源用 query_api_source。仅允许单条 SELECT/WITH 语句。`,
+        ? `对 PostgreSQL 数据库执行只读 SELECT 查询（search_path=data，仅限本地 BI/演示表与已同步落地表）。常用表：daily_metrics(stat_date,region,channel,gmv,orders,active_users,new_users,conversion_rate,avg_order_value)、orders(order_no,user_id,region,channel,category,product_id,amount,quantity,status,created_at)、products(name,category,price,cost)、regions(name,tier)、channel_daily_metrics(stat_date,ad_channel,platform,region,spend,impressions,clicks,downloads,registrations,fd_users,fd_amount,rd_users,rd_amount；投放渠道效果分析：ad_channel取值Meta/X/TikTok，platform取值app/web，fd=首次充钱，rd=召回再充钱)、channel_campaigns(campaign_no,ad_channel,platform,objective,campaign_name,status,start_date,daily_budget,total_spend,downloads,registrations,fd_users,rd_users)、${GOOGLE_ADS_SQL_TABLES_HINT}。完整表/列结构用 inspect_schema 确认。日期类 stat_date 列为 DATE 类型。仅允许单条 SELECT/WITH 语句。`
+        : `对 PostgreSQL 数据库执行只读 SELECT 查询（search_path=data）。本地 SQL 总开关已关闭，当前仅开放 Google Ads 已同步落地表（由定时同步 T+1 入库）：${GOOGLE_ADS_SQL_TABLES_HINT}（完整结构用 inspect_schema）。金额为账户币种；ctr 等 rate/share 列为 0~1 比例，跨行汇总须用基列重算（如 CTR=SUM(clicks)/SUM(impressions)）。其他本地表一律不可查询；GA4 等未落地 API 源用 query_api_source。仅允许单条 SELECT/WITH 语句。`,
       schema: z.object({
         sql: z.string().describe("只读 SQL 查询语句（SELECT 或 WITH 开头）"),
       }),
@@ -278,7 +341,7 @@ export function createInspectSchemaTool(ctx: AgentRunContext) {
     },
     {
       name: "inspect_schema",
-      description: "查看 data schema 的表结构：不传 table 返回所有可见表概览；传 table 返回该表列名与类型。本地 SQL 总开关关闭时仅可见已同步落地表（如 google_ads_daily_metrics）。",
+      description: "查看 data schema 的表结构：不传 table 返回所有可见表概览；传 table 返回该表列名与类型。本地 SQL 总开关关闭时仅可见已同步落地表（Google Ads 日报表与事件/关键词/素材/搜索词/tCPA 明细表）。",
       schema: z.object({
         table: z.string().optional().describe("表名（可选），如 daily_metrics"),
       }),
@@ -868,6 +931,13 @@ export async function runtimeTablesHint(): Promise<string> {
       const dims = m.dimensions.map((d) => d.id).join(", ");
       const mets = m.metrics.map((x) => x.id).join(", ");
       let line = `- ${m.schema}.${m.table}（${m.name}）：${dims} | 指标：${mets}`;
+      // 表间关联（语义层 relations）：提示 sql_query 关联键与基数
+      if (m.relations?.length) {
+        line += ` | 关联：${m.relations.map((r) => `${r.table} ON ${r.on.join("+")}（${r.description}）`).join("；")}`;
+      }
+      if (LARGE_TABLES.has(m.table.toLowerCase())) {
+        line += ` | ⚠️ 百万行级大表：SQL 必须限定 stat_date、聚合并 LIMIT≤${LARGE_TABLE_MAX_LIMIT}，算子必须同时传 from/to`;
+      }
       const fresh = await queryTableFreshness(m.schema, m.table, m.timeColumn);
       if (fresh) {
         line += fresh.count === 0
@@ -887,6 +957,6 @@ export async function runtimeTablesHint(): Promise<string> {
   // 本地 SQL 通路断开：字典置顶横幅，本地表仅供结构参考，取数一律经 API 数据源；已同步落地白名单表例外
   const banner = env.ASK_LOCAL_SQL_ENABLED
     ? ""
-    : "⚠️ 本地 SQL 查询已停用（ASK_LOCAL_SQL_ENABLED=false）：除已同步落地白名单表（data.google_ads_daily_metrics，可用 sql_query/本地算子查询）外，下列本地表仅供结构参考、不可查询；取数一律经 API 数据源——其他已建模 API 源用 run_operator（aggregate/filter/timeseries/anomaly 自动直连 API），GA4 用 query_api_source。\n";
+    : "⚠️ 本地 SQL 查询已停用（ASK_LOCAL_SQL_ENABLED=false）：除已同步落地白名单表（Google Ads 日报表与事件/关键词/素材/搜索词/tCPA 明细表 data.google_ads_daily_*，可用 sql_query/本地算子查询）外，下列本地表仅供结构参考、不可查询；取数一律经 API 数据源——其他已建模 API 源用 run_operator（aggregate/filter/timeseries/anomaly 自动直连 API），GA4 用 query_api_source。\n";
   return banner + lines.join("\n");
 }

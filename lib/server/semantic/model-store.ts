@@ -6,6 +6,7 @@ import {
   DEMO_SEMANTIC_MODELS,
   type DimensionField,
   type MetricField,
+  type ModelRelation,
   type SemanticModelDef,
 } from "./semantic-query";
 
@@ -73,6 +74,8 @@ export interface SemanticFieldsPayload {
   dimensions?: DimensionField[];
   timeColumn?: string;
   description?: string;
+  /** 表间关联关系（初始化脚本写入，界面编辑不修改） */
+  relations?: ModelRelation[];
 }
 
 /** 默认种子模型 ID 判定（代码常量，只读，不可经 API 编辑/删除） */
@@ -112,6 +115,7 @@ export function recordToModelDef(m: {
     dimensions: fields.dimensions ?? [],
     description: fields.description ?? `自定义模型${m.dataSource ? `（数据源：${m.dataSource.name}）` : ""}`,
     dataSourceId: m.dataSourceId ?? null,
+    ...(fields.relations?.length ? { relations: fields.relations } : {}),
   };
 }
 
