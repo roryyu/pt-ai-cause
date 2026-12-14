@@ -17,6 +17,14 @@ COPY prisma ./prisma
 COPY vendor ./vendor
 RUN npm ci --include=dev
 
+# PDF 每日报告（scripts/send-daily-reports.ts）：Playwright Chromium + 系统依赖 + 中文字体。
+# 浏览器装到共享路径，供下方切换的 node 用户读取；版本随 package-lock 中的 playwright 锁定
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN npx playwright install --with-deps chromium \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+
 # 源码与构建。next build 在构建期会导入服务端模块（lib/env.ts 的 zod 校验 fail-fast），
 # 故为构建层提供可通过校验的占位值；这些值仅存在于该 RUN 层，运行时由容器环境变量覆盖
 COPY . .
@@ -36,8 +44,9 @@ RUN APP_ENV=production \
 
 # 运行时可写目录：服务器上被 bind mount 覆盖为宿主目录；
 # 本地全容器运行时直接写镜像层，故预授权给 node 用户（UID 1000，与宿主 /srv/cause 属主一致）
-RUN mkdir -p data/research-graph public/exports .deliveries \
-    && chown -R node:node /app/.next /app/data /app/public /app/.deliveries
+# .reports：send-daily-reports.ts --dry-run / generate-daily-reports.ts 的 PDF 输出目录（容器内临时查看，不持久化）
+RUN mkdir -p data/research-graph public/exports .deliveries .reports \
+    && chown -R node:node /app/.next /app/data /app/public /app/.deliveries /app/.reports
 
 USER node
 EXPOSE 3100

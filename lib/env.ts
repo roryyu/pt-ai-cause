@@ -75,6 +75,12 @@ export const serverEnvSchema = z.object({
   ADJUST_QUERY_CACHE_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   /** /ask 本地 SQL 通路开关：默认 false（断开）——不装配 sql_query/inspect_schema 工具，算子本地 SQL 路径拒绝执行，仅经 API 数据源取数；本地同步数据恢复后如需本地分析再置 true */
   ASK_LOCAL_SQL_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+
+  // ---------- Lark 每日数据报告（应用机器人；与 Decision 告警各自配置，凭据仅服务端读取） ----------
+  /** 定时发送开关：默认关闭，scripts/send-daily-reports.ts 直接跳过（--dry-run / --to / 管理页「立即发送」不受影响）；收件人在管理页「报告订阅」维护 */
+  LARK_REPORT_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  LARK_APP_ID: z.string().trim().optional(),
+  LARK_APP_SECRET: z.string().trim().optional(),
 });
 
 /** 服务端环境变量类型（从 Schema 推断） */
@@ -100,6 +106,9 @@ export function parseServerEnv(source: Record<string, string | undefined>): Serv
       const url = new URL(parsed.data[key]);
       if (url.protocol !== "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) throw new Error(`Production requires HTTPS ${key}`);
     }
+  }
+  if (parsed.data.LARK_REPORT_ENABLED && (!parsed.data.LARK_APP_ID || !parsed.data.LARK_APP_SECRET)) {
+    throw new Error("启用 Lark 每日报告必须配置 LARK_APP_ID 和 LARK_APP_SECRET");
   }
   if (parsed.data.SESSION_POLICY_V1_MODE === "enforce" && (!parsed.data.IDENTITY_SESSION_CLIENT_ID || !parsed.data.IDENTITY_SESSION_CLIENT_SECRET)) throw new Error("Enforced sessions require restricted Identity status credentials");
   return parsed.data;

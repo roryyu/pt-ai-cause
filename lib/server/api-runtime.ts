@@ -2,25 +2,12 @@ import { AuthError } from "@pt-ai/bff-auth/core";
 import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 
+import { ApiError } from "@/lib/server/api-error";
 import { AccessUnavailableError } from "@/lib/server/auth/access-client";
 import { type Actor, requireBusinessSession } from "@/lib/server/auth/session";
 
-/**
- * 统一 API 错误类（项目规范 4.5）
- * 三类错误：ApiError（业务） / ZodError（校验） / 未知错误（500）
- */
-export class ApiError extends Error {
-  constructor(
-    public readonly status: number,
-    public readonly code: string,
-    public readonly message_: string,
-    public readonly retryable = false,
-    public readonly details?: unknown,
-  ) {
-    super(message_);
-    this.name = "ApiError";
-  }
-}
+// ApiError 定义在独立文件（无 next/server 等依赖，供 CLI 与纯逻辑模块使用），此处转出保持原有导入路径
+export { ApiError };
 
 /** 安全响应头（项目规范 4.6） */
 const SECURITY_HEADERS: Record<string, string> = {

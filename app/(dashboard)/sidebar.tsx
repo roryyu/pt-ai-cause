@@ -13,6 +13,7 @@ import {
   Layers,
   Boxes,
   ScrollText,
+  Send,
 } from "lucide-react";
 import { useState } from "react";
 import { cn } from "@/lib/utils";
@@ -32,6 +33,7 @@ const ADMIN_ITEMS = [
   { href: "/semantic", label: "语义层", icon: Layers },
   { href: "/operators", label: "算子中心", icon: Boxes },
   { href: "/mcp-logs", label: "MCP 日志", icon: ScrollText },
+  { href: "/report-subscriptions", label: "报告订阅", icon: Send },
 ] as const;
 
 export function Sidebar() {

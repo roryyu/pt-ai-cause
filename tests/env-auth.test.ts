@@ -17,3 +17,8 @@ it("enforce requires a restricted Identity status client; read cache is bounded"
   expect(parseServerEnv({ ...base, SESSION_POLICY_V1_MODE: "enforce", IDENTITY_SESSION_CLIENT_ID: "pt-ai-session-status-cause", IDENTITY_SESSION_CLIENT_SECRET: "isolated-status-fixture" }).SESSION_POLICY_V1_MODE).toBe("enforce");
   expect(() => parseServerEnv({ ...base, ACCESS_PRINCIPAL_CACHE_SECONDS: "61" })).toThrow();
 });
+it("Lark 每日报告默认关闭；开启定时发送时必须配齐应用凭据", () => {
+  expect(parseServerEnv(base).LARK_REPORT_ENABLED).toBe(false);
+  expect(() => parseServerEnv({ ...base, LARK_REPORT_ENABLED: "true", LARK_APP_ID: "cli_fixture" })).toThrow("LARK_APP_SECRET");
+  expect(parseServerEnv({ ...base, LARK_REPORT_ENABLED: "true", LARK_APP_ID: "cli_fixture", LARK_APP_SECRET: "secret_fixture" }).LARK_REPORT_ENABLED).toBe(true);
+});
