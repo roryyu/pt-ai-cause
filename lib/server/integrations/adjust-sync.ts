@@ -20,9 +20,9 @@
  *
  * 依赖 .env：ADJUST_API_TOKEN（必填）、DATABASE_URL、
  *           ADJUST_RS_API_BASE_URL（可选）、ADJUST_RS_UTC_OFFSET（可选，缺省 +08:00）
- * 同步范围：只同步 decision.campaigns 的 name 命中 campaign_network 的行
- *          （上游 campaign_network__in 精准过滤 + 落库前本地二次校验）；
- *          与 google-ads-sync 同口径：同步本身不受 ADJUST_QUERY_CACHE_ENABLED 门控
+ * 同步范围：全量 network（不按计划名过滤）。Adjust 是全渠道归因平台，Google Ads 之外的
+ *          厂商商店、程序化、自然量、web 等渠道都要落库（2026-12-14 起取消 decision.campaigns 白名单）；
+ *          同步本身不受 ADJUST_QUERY_CACHE_ENABLED 门控
  *          （该开关仍管查询缓存/分解落库/本地 SQL 守卫，行为不变）。
  * 幂等：重复执行为 upsert / 先删后插，可安全重跑；单日失败不阻断整批回补（记 warning 续跑）。
  */
@@ -163,9 +163,9 @@ export function parseEventIds(body: string): string[] {
   return [...new Set(body.match(/\b[a-z][a-z0-9]+\b/g) ?? [])];
 }
 
-/** 组装单个分块的 /csv_report 请求参数（维度/指标/区间/时区/排序；campaignNames 非空时附 campaign_network__in 精准过滤）。
+/** 组装单个分块的 /csv_report 请求参数（维度/指标/区间/时区/排序；全量 network，不加计划名过滤）。
  * metrics 用上游 slug（经 COLUMN_SOURCES 映射，当前本地列名与上游 slug 一致）。 */
-export function buildSyncReportParams(datePeriod: string, utcOffset: string, campaignNames?: string[]): Record<string, string> {
+export function buildSyncReportParams(datePeriod: string, utcOffset: string): Record<string, string> {
   const upstreamMetrics = COLUMN_SOURCES.filter((c) => c.kind !== "dim").map((c) => c.slug);
   const params: Record<string, string> = {
     dimensions: ADJUST_DIMENSION_COLUMNS.join(","),
@@ -174,23 +174,7 @@ export function buildSyncReportParams(datePeriod: string, utcOffset: string, cam
     utc_offset: utcOffset,
     sort: "-installs",
   };
-  if (campaignNames && campaignNames.length > 0) params["campaign_network__in"] = campaignNames.join(",");
   return params;
-}
-
-/**
- * 同步白名单：decision.campaigns 的 name（去空去重，排序稳定）。
- * decision schema/表不存在（如未部署 decision 的库）时返回空数组，由主流程记 warning 跳过。
- */
-export async function loadDecisionCampaignNames(): Promise<string[]> {
-  try {
-    const rows = await prisma.$queryRawUnsafe<Array<{ name: string }>>(
-      "SELECT DISTINCT name FROM decision.campaigns WHERE name IS NOT NULL AND name <> '' ORDER BY name",
-    );
-    return rows.map((r) => r.name);
-  } catch {
-    return [];
-  }
 }
 
 /**
@@ -388,15 +372,6 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
   const datePeriod = useRange ? `${options.from}:${options.to}` : `-${days}d:-1d`;
   const warnings: string[] = [];
 
-  // ─── 0. 同步白名单：decision.campaigns.name ↔ campaign_network（与 google-ads 同步同口径，不受落地开关门控） ───
-  const campaignNames = await loadDecisionCampaignNames();
-  if (campaignNames.length === 0) {
-    const skipped = "decision.campaigns 无可用 name（表不存在或为空），本次跳过同步";
-    log(`⏭️ ${skipped}`);
-    return { ok: true, datePeriod, utcOffset, upserted: 0, chunks: 0, failedDays: [], skipped, warnings };
-  }
-  log(`→ 同步白名单：decision.campaigns 共 ${campaignNames.length} 个 name（campaign_network__in 精准过滤）`);
-
   // ─── 1. 事件 slug 动态校验（上游改名预警，不阻断同步） ──────────────────
   // 报表指标 slug 约定：{事件id}_events；/events 终端返回事件 id（无 _events 后缀）
   log("→ 校验自定义事件 slug（/events 终端）...");
@@ -436,7 +411,7 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
   const failedDays: string[] = [];
   for (const chunk of chunks) {
     try {
-      const reportRes = await rsFetch(base, "csv_report", buildSyncReportParams(chunk, utcOffset, campaignNames), token);
+      const reportRes = await rsFetch(base, "csv_report", buildSyncReportParams(chunk, utcOffset), token);
       if (reportRes.status === 204) {
         log(`   ${chunk}：204 区间无数据，跳过`);
         continue;
@@ -446,9 +421,7 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
       }
       const table = parseCsvTable(await reportRes.text());
       // 主键关键列（day/network/country_code）缺失的行剔除；os_name/campaign_network 允许空串
-      // 白名单二次校验：只落 campaign_network 命中 decision.campaigns.name 的行（防上游过滤口径偏差）
-      const whitelist = new Set(campaignNames);
-      const records = csvTableToObjects(table).filter((r) => r["day"] && r["network"] && r["country_code"] && whitelist.has(String(r["campaign_network"] ?? "")));
+      const records = csvTableToObjects(table).filter((r) => r["day"] && r["network"] && r["country_code"]);
       if (records.length === 0) {
         log(`   ${chunk}：无有效数据行，跳过`);
         continue;

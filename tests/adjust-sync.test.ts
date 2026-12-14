@@ -19,7 +19,6 @@ import {
   buildDayChunks,
   buildDateRangeChunks,
   parseEventIds,
-  loadDecisionCampaignNames,
   runAdjustSync,
   AdjustSyncConfigError,
 } from "@/lib/server/integrations/adjust-sync";
@@ -37,32 +36,9 @@ describe("runAdjustSync 同步门控（落地开关仅管查询链路）", () =>
     await expect(runAdjustSync({ days: 3 })).rejects.toThrow(AdjustSyncConfigError);
   });
 
-  it("decision.campaigns 无可用 name（表不存在/为空）：合法跳过，不请求上游", async () => {
-    envMock.ADJUST_API_TOKEN = "test-token";
-    prismaMock.$queryRawUnsafe.mockResolvedValue([]);
-    const result = await runAdjustSync({ days: 1 });
-    expect(result).toMatchObject({ ok: true, upserted: 0, chunks: 0, failedDays: [] });
-    expect(result.skipped).toContain("decision.campaigns");
-    delete envMock.ADJUST_API_TOKEN;
-  });
-});
-
-// ─── 同步白名单：decision.campaigns.name ↔ campaign_network ─────────────────
-
-describe("loadDecisionCampaignNames / campaign_network__in 过滤", () => {
-  it("白名单取 decision.campaigns 去空去重 name；表不存在时降级空数组", async () => {
-    prismaMock.$queryRawUnsafe.mockResolvedValue([{ name: "A" }, { name: "B" }]);
-    expect(await loadDecisionCampaignNames()).toEqual(["A", "B"]);
-    expect(prismaMock.$queryRawUnsafe.mock.calls[0]![0]).toContain("decision.campaigns");
-    prismaMock.$queryRawUnsafe.mockRejectedValue(new Error("schema decision does not exist"));
-    expect(await loadDecisionCampaignNames()).toEqual([]);
-  });
-
-  it("buildSyncReportParams：传入白名单附 campaign_network__in，缺省不附（兼容旧调用）", () => {
-    const params = buildSyncReportParams("-1d:-1d", DEFAULT_UTC_OFFSET, ["XC_iOS", "GP APP"]);
-    expect(params["campaign_network__in"]).toBe("XC_iOS,GP APP");
+  it("全量 network 同步：不读 decision.campaigns，也不附 campaign_network__in", async () => {
     expect(buildSyncReportParams("-1d:-1d", DEFAULT_UTC_OFFSET)["campaign_network__in"]).toBeUndefined();
-    expect(buildSyncReportParams("-1d:-1d", DEFAULT_UTC_OFFSET, [])["campaign_network__in"]).toBeUndefined();
+    expect(Object.keys(buildSyncReportParams("-1d:-1d", DEFAULT_UTC_OFFSET))).not.toContain("campaign_network__in");
   });
 });
 
