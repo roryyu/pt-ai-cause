@@ -63,12 +63,27 @@ const ActionSchema = z.discriminatedUnion("action", [
   "日期起止顺序必须正确，单次最多 366 天"),
 ]);
 
-export function googleAdsSourceConfig(customerId?: string, loginCustomerId?: string) {
+/**
+ * Google Ads 数据源配置。
+ * - loginCustomerId：默认经理账户（实时查询未指定经理时使用）
+ * - loginCustomerIds：同步的全部经理账户（多经理时写入，含默认经理）；同步逐个枚举其下启用的客户账号
+ */
+export function googleAdsSourceConfig(customerId?: string, loginCustomerId?: string, loginCustomerIds?: readonly string[]) {
+  const managers = googleAdsManagerIds({ loginCustomerId, loginCustomerIds });
   return {
     endpoint: GOOGLE_ADS_ENDPOINT, protocol: "google_ads" as const, authType: "adc" as const,
     ...(customerId ? { customerId: GoogleAdsCustomerIdSchema.parse(customerId) } : {}),
-    ...(loginCustomerId ? { loginCustomerId: GoogleAdsCustomerIdSchema.parse(loginCustomerId) } : {}),
+    ...(managers[0] ? { loginCustomerId: managers[0] } : {}),
+    ...(managers.length > 1 ? { loginCustomerIds: managers } : {}),
   };
+}
+
+/** 配置中的全部经理账户 ID：默认经理在前，去重并校验 10 位格式 */
+export function googleAdsManagerIds(config: { loginCustomerId?: unknown; loginCustomerIds?: unknown }): string[] {
+  const list = [config.loginCustomerId, ...(Array.isArray(config.loginCustomerIds) ? config.loginCustomerIds : [])]
+    .filter((v): v is string => typeof v === "string" && v.trim() !== "")
+    .map((v) => GoogleAdsCustomerIdSchema.parse(v.replace(/-/g, "").trim()));
+  return [...new Set(list)];
 }
 
 /** 请求只接受操作模板，账户切换不允许带入主机、凭证或自由 GAQL。 */

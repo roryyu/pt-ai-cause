@@ -26,7 +26,7 @@ export function GoogleAdsAuthHelp() {
 }
 
 export function GoogleAdsPanel({ source, onSaved }: {
-  source: { id: string; name: string; meta: { customerId?: string; loginCustomerId?: string } | null };
+  source: { id: string; name: string; meta: { customerId?: string; loginCustomerId?: string; loginCustomerIds?: string[] } | null };
   onSaved: () => void;
 }) {
   const [customerId, setCustomerId] = useState(source.meta?.customerId ?? "");
@@ -125,6 +125,11 @@ export function GoogleAdsPanel({ source, onSaved }: {
           <input aria-label="Google Ads 经理 ID" className={`${control} w-full`} style={style} value={loginCustomerId} onChange={(e) => { clearScope(); setLoginCustomerId(e.target.value); }} />
         </label>
       </div>
+      {(source.meta?.loginCustomerIds?.length ?? 0) > 1 && (
+        <p className="text-xs" style={{ color: "var(--muted)" }}>
+          数据同步的经理账户：{source.meta!.loginCustomerIds!.join("、")}（逐个自动发现其下启用的客户账号；上方经理 ID 为默认经理，用于实时查询）
+        </p>
+      )}
       <div className="flex flex-wrap gap-2">
         <button className={control} style={style} disabled={!customerId} onClick={() => run("account")}>检查账户类型</button>
         <button className={control} style={style} disabled={!customerId} onClick={save}>保存为默认查询账户</button>

@@ -23,6 +23,8 @@ export interface ApiSourceConfig {
   protocol: "rest" | "graphql" | "ga4" | "google_ads";
   customerId?: string;
   loginCustomerId?: string;
+  /** Google Ads 同步的全部经理账户（多经理时，含 loginCustomerId） */
+  loginCustomerIds?: string[];
   authType: "none" | "bearer" | "api_key" | "basic" | "adc";
   /** GA4 数字属性 ID；认证由服务端 ADC 提供 */
   propertyId?: string;

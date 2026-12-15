@@ -90,6 +90,23 @@ describe("POST /api/v1/daily-metrics-google-info", () => {
     expect(calls.every((o) => o.headers["login-customer-id"] === manager)).toBe(true);
   });
 
+  it("多经理：默认经理无权限（403）时换下一个经理查询", async () => {
+    const other = "8447782295";
+    sourceConfig = { protocol: "google_ads", loginCustomerId: manager, loginCustomerIds: [manager, other] };
+    mocks.request.mockImplementation(async (options) => {
+      if (options.headers["login-customer-id"] !== other) {
+        throw Object.assign(new Error("denied"), { response: { status: 403, data: { error: { code: 403, status: "PERMISSION_DENIED", message: "User doesn't have permission" } } } });
+      }
+      return mockSdk(options);
+    });
+    const res = await POST(req(input));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, data: [{ metric: "Firstdeposit-s2s", category: "PURCHASE", metric_zh: "购买" }] });
+    const logins = mocks.request.mock.calls.map(([o]) => o.headers["login-customer-id"]);
+    expect(logins[0]).toBe(manager);
+    expect(logins.slice(1).every((l) => l === other)).toBe(true);
+  });
+
   it("相同入参命中缓存，字段顺序与数字形式不影响命中", async () => {
     const first = await (await POST(req(input))).json();
     rows = [];

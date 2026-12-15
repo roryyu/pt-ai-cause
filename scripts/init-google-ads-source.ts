@@ -5,9 +5,11 @@
  * POST /api/v1/datasources 的 google_ads 分支一致：固定官方 endpoint + 服务端 ADC，
  * 不存任何凭证；认证由 google-auth-library 默认凭据链提供。
  *
- * 运行：npx tsx scripts/init-google-ads-source.ts [--customer-id 1234567890] [--login-customer-id 9876543210]
+ * 运行：npx tsx scripts/init-google-ads-source.ts [--customer-id 1234567890] [--login-customer-id 9876543210[,1112223334]]
  *   两个 ID 均可选（去掉连字符的 10 位数字）；缺省时 ask 会先走 accounts 发现账户，
  *   也可之后在数据源管理页的 Google Ads 面板保存默认账户。
+ *   --login-customer-id 可用逗号给多个经理账户：第一个为默认经理（实时查询用），
+ *   同步会逐个枚举全部经理下启用的客户账号（自动发现，新增客户账号无需改配置）。
  *
  * 前置：DATABASE_URL 指向的库须已执行 prisma migrate deploy
  * 幂等：按 name+type 定位，存在则刷新 config
@@ -27,7 +29,8 @@ const idArg = (flag: string) => {
 const { prisma } = await import("../lib/db");
 const { googleAdsSourceConfig } = await import("../lib/server/connectors/google-ads");
 
-const config = JSON.stringify(googleAdsSourceConfig(idArg("--customer-id"), idArg("--login-customer-id")));
+const managers = (idArg("--login-customer-id") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const config = JSON.stringify(googleAdsSourceConfig(idArg("--customer-id"), managers[0], managers));
 const existing = await prisma.$queryRawUnsafe<Array<{ id: string }>>(
   "SELECT id FROM cause.data_sources WHERE name = $1 AND type = $2 LIMIT 1",
   "Google Ads", "api",

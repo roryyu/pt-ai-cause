@@ -14,9 +14,11 @@
  *   每日拉账户时区的昨日数据；幂等可重跑）
  *
  * 链路：
- * 1. 读取已注册数据源「Google Ads」config（customerId/loginCustomerId，init-google-ads-source.ts 注册）
- * 2. 账户发现：配置经理账户（loginCustomerId）时动态枚举其下全部启用投放客户账号逐个同步；
- *    仅配置 customerId 时同步该单账户。「昨日」按各账户自己的时区计算，避免跨日错位
+ * 1. 读取已注册数据源「Google Ads」config（customerId / loginCustomerId / loginCustomerIds，init-google-ads-source.ts 注册）
+ * 2. 账户发现：配置经理账户时，逐个经理动态枚举其下全部启用投放客户账号（多经理见 loginCustomerIds，
+ *    新增客户账号无需改配置），每个客户账号经其所属经理（login-customer-id）查询；同一客户出现在多个经理下时取首个；
+ *    单个经理枚举失败记为告警、不阻断其他经理。仅配置 customerId 时同步该单账户。
+ *    「昨日」按各账户自己的时区计算，避免跨日错位
  * 3. 建表（幂等）：data.google_ads_daily_metrics，PK(stat_date, customer_id, campaign_id)；
  *    data.google_ads_daily_event_metrics，PK(stat_date, customer_id, campaign_id, action)；
  *    线上由 Prisma 迁移 20261201105000_google_ads_daily_metrics / 20261204100000_google_ads_daily_event_metrics
@@ -44,7 +46,7 @@
 import { prisma } from "@/lib/db";
 import { computeBackoffMs } from "@/lib/server/connectors/api-cache";
 import { parseRetryAfterMs } from "@/lib/server/connectors/api";
-import { GoogleAdsCustomerIdSchema, googleAdsError } from "@/lib/server/connectors/google-ads";
+import { GoogleAdsCustomerIdSchema, googleAdsError, googleAdsManagerIds } from "@/lib/server/connectors/google-ads";
 import { CATEGORY_LABELS } from "@/lib/server/connectors/google-ads-conversion-info";
 
 const API_ROOT = "https://googleads.googleapis.com/v26";
@@ -437,6 +439,8 @@ export interface GoogleAdsSyncOptions {
   to?: string;
   /** 只同步这些表（缺省全部六张）；回补单表时限定，避免重拉其余表浪费 API 配额 */
   tables?: readonly SyncTableKey[];
+  /** 只同步这些客户账号（10 位 ID，须在自动发现的账户内）；缺省全部。新增账号回补历史时限定，避免重拉其他账号 */
+  accounts?: readonly string[];
   /** 进度日志回调（CLI / API 各自的输出通道） */
   onLog?: (message: string) => void;
 }
@@ -726,18 +730,27 @@ export interface SyncAccount {
   name: string;
   currencyCode: string;
   timeZone: string;
+  /** 查询该账户时使用的经理账户（login-customer-id）；单账户配置时为空 */
+  loginCustomerId?: string;
 }
 
 /** customer_client 行 → 同步账户列表：只留非经理、启用（status 缺省视为启用）、合法 10 位 ID，去重按 ID 排序 */
-export function selectSyncAccounts(rows: Array<Record<string, unknown>>): SyncAccount[] {
+export function selectSyncAccounts(rows: Array<Record<string, unknown>>, loginCustomerId?: string): SyncAccount[] {
   const map = new Map<string, SyncAccount>();
   for (const row of rows) {
     const c = row.customerClient as { id?: string; descriptiveName?: string; manager?: boolean; status?: string; currencyCode?: string; timeZone?: string } | undefined;
     const id = String(c?.id ?? "");
     if (!/^\d{10}$/.test(id) || c?.manager) continue;
     if (c?.status && c.status !== "ENABLED") continue;
-    map.set(id, { id, name: c?.descriptiveName ?? "", currencyCode: c?.currencyCode ?? "", timeZone: c?.timeZone || "UTC" });
+    map.set(id, { id, name: c?.descriptiveName ?? "", currencyCode: c?.currencyCode ?? "", timeZone: c?.timeZone || "UTC", ...(loginCustomerId ? { loginCustomerId } : {}) });
   }
+  return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/** 合并多个经理下发现的账户：同一客户只保留首个经理的记录，结果按 ID 排序 */
+export function mergeManagerAccounts(groups: SyncAccount[][]): SyncAccount[] {
+  const map = new Map<string, SyncAccount>();
+  for (const group of groups) for (const account of group) if (!map.has(account.id)) map.set(account.id, account);
   return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
@@ -968,10 +981,10 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     "SELECT id, config FROM cause.data_sources WHERE name = $1 AND type = $2 LIMIT 1",
     "Google Ads", "api",
   );
-  const config = (typeof sources[0]?.config === "string" ? JSON.parse(sources[0].config) : sources[0]?.config ?? {}) as { customerId?: string; loginCustomerId?: string };
+  const config = (typeof sources[0]?.config === "string" ? JSON.parse(sources[0].config) : sources[0]?.config ?? {}) as { customerId?: string; loginCustomerId?: string; loginCustomerIds?: string[] };
   const customerId = config.customerId ? GoogleAdsCustomerIdSchema.parse(config.customerId) : undefined;
-  const loginCustomerId = config.loginCustomerId ? GoogleAdsCustomerIdSchema.parse(config.loginCustomerId) : undefined;
-  if (!customerId && !loginCustomerId) {
+  const managerIds = googleAdsManagerIds(config);
+  if (!customerId && managerIds.length === 0) {
     throw new GoogleAdsSyncConfigError("Google Ads 数据源未配置账户：先运行 npx tsx scripts/init-google-ads-source.ts --customer-id <10位ID> [--login-customer-id <经理ID>]（配置经理 ID 时自动同步其下全部启用客户账号）");
   }
   const auth = await getAuth().catch((error: unknown) => {
@@ -980,11 +993,28 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
 
   // ─── 2. 账户发现（经理模式枚举全部启用投放客户账号；「昨日」按各账户时区） ───
   let accounts: SyncAccount[];
-  if (loginCustomerId) {
-    log(`→ 枚举经理账户 ${loginCustomerId} 下的投放客户账号 ...`);
-    const clientRows = await searchAll(auth, loginCustomerId, loginCustomerId, CLIENT_LIST_QUERY);
-    accounts = selectSyncAccounts(clientRows);
-    if (accounts.length === 0) throw new GoogleAdsSyncConfigError(`经理账户 ${loginCustomerId} 下没有启用的投放客户账号（customer_client），请核对服务账号授权`);
+  const warnings: string[] = [];
+  if (managerIds.length) {
+    const groups: SyncAccount[][] = [];
+    const managerErrors: string[] = [];
+    for (const manager of managerIds) {
+      log(`→ 枚举经理账户 ${manager} 下的投放客户账号 ...`);
+      try {
+        const found = selectSyncAccounts(await searchAll(auth, manager, manager, CLIENT_LIST_QUERY), manager);
+        log(`   经理 ${manager}：${found.length} 个启用的客户账号`);
+        if (found.length === 0) warnings.push(`经理账户 ${manager} 下没有启用的投放客户账号`);
+        groups.push(found);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        managerErrors.push(`${manager}：${msg}`);
+        warnings.push(`经理账户 ${manager} 枚举客户账号失败（已跳过，其下账号本次未同步）：${msg}`);
+        log(`   ⚠️ 经理 ${manager} 枚举失败：${msg}`);
+      }
+    }
+    accounts = mergeManagerAccounts(groups);
+    if (accounts.length === 0) {
+      throw new GoogleAdsSyncConfigError(`经理账户 ${managerIds.join("、")} 下没有可同步的启用投放客户账号，请核对服务账号授权${managerErrors.length ? `（${managerErrors.join("；")}）` : ""}`);
+    }
   } else {
     log(`→ 拉取账户 ${customerId} 元信息 ...`);
     const accountRows = await searchAll(auth, customerId!, undefined,
@@ -994,9 +1024,15 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     if (account.manager) throw new GoogleAdsSyncConfigError(`账户 ${customerId} 是经理账户：请在数据源配置 loginCustomerId（自动枚举客户账号）或改为实际投放子账户`);
     accounts = [{ id: customerId!, name: account.descriptiveName ?? "", currencyCode: account.currencyCode ?? "", timeZone: account.timeZone || "UTC" }];
   }
+  if (options.accounts?.length) {
+    const wanted = new Set(options.accounts.map((id) => GoogleAdsCustomerIdSchema.parse(id.replace(/-/g, "").trim())));
+    const missing = [...wanted].filter((id) => !accounts.some((a) => a.id === id));
+    if (missing.length) throw new GoogleAdsSyncConfigError(`指定的客户账号不在已配置经理账户下的启用账户中：${missing.join("、")}（可同步：${accounts.map((a) => a.id).join("、")}）`);
+    accounts = accounts.filter((a) => wanted.has(a.id));
+    log(`→ 本次仅同步指定客户账号：${[...wanted].join("、")}`);
+  }
   const datePeriod = options.from && options.to ? `${options.from}:${options.to}` : `-${Math.max(1, Math.floor(options.days ?? 1))}d:-1d`;
-  const warnings: string[] = [];
-  log(`   共 ${accounts.length} 个客户账号：${accounts.map((a) => `${a.id}「${a.name}」${a.currencyCode}/${a.timeZone}`).join("、")}`);
+  log(`   共 ${accounts.length} 个客户账号：${accounts.map((a) => `${a.id}「${a.name}」${a.currencyCode}/${a.timeZone}${a.loginCustomerId ? `（经理 ${a.loginCustomerId}）` : ""}`).join("、")}`);
 
   // ─── 3. 建表（幂等） ──────────────────────────────────────────────────────
   log(`→ 确保 ${TABLE} 表存在（日×账户×Campaign 3 维主键 + ${COLUMN_SOURCES.length - DIM_COUNT} 属性/指标列）...`);
@@ -1039,7 +1075,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
         let dayRows = 0;
         if (want("daily")) {
           // 日报表 data.google_ads_daily_metrics
-          const rows = await searchAll(auth, account.id, loginCustomerId, buildDailyQuery(date));
+          const rows = await searchAll(auth, account.id, account.loginCustomerId, buildDailyQuery(date));
           // 主键关键列缺失的行剔除（正常响应必含 segments.date / campaign.id）
           const valid = rows.filter((r) => fieldValue(r, "segments.date") && fieldValue(r, "campaign.id"));
           const n = valid.length ? await upsertBatch(TABLE, INSERT_COLS, DIM_COUNT, valid.map(rowToValues)) : 0;
@@ -1050,7 +1086,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
         }
         if (want("event")) {
           // 事件表 data.google_ads_daily_event_metrics（全部转化动作，主键缺失行剔除）
-          const eventRows = await searchAll(auth, account.id, loginCustomerId, buildEventQuery(date));
+          const eventRows = await searchAll(auth, account.id, account.loginCustomerId, buildEventQuery(date));
           const eventValues = eventRows.map(eventRowToValues).filter((v): v is unknown[] => v !== null);
           const en = eventValues.length ? await upsertBatch(EVENT_TABLE, EVENT_INSERT_COLS, EVENT_DIM_COUNT, eventValues) : 0;
           eventUpserted += en;
@@ -1060,7 +1096,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
         }
         if (want("keyword")) {
           // 关键词表 data.google_ads_daily_keyword_metrics（keyword_view，当日有展示的关键词）
-          const keywordRows = await searchAll(auth, account.id, loginCustomerId, buildKeywordQuery(date));
+          const keywordRows = await searchAll(auth, account.id, account.loginCustomerId, buildKeywordQuery(date));
           const keywordValues = keywordRows.map(keywordRowToValues).filter((v): v is unknown[] => v !== null);
           const kn = keywordValues.length ? await upsertBatch(KEYWORD_TABLE, KEYWORD_COLUMNS.map((c) => c.col), KEYWORD_DIM_COUNT, keywordValues) : 0;
           keywordUpserted += kn;
@@ -1073,7 +1109,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
           const assetCounts: string[] = [];
           let an = 0;
           for (const source of ASSET_SOURCES) {
-            const assetRows = await searchAll(auth, account.id, loginCustomerId, buildAssetQuery(source, date));
+            const assetRows = await searchAll(auth, account.id, account.loginCustomerId, buildAssetQuery(source, date));
             const assetValues = assetRows.map((r) => assetRowToValues(source, r)).filter((v): v is unknown[] => v !== null);
             an += assetValues.length ? await upsertBatch(ASSET_TABLE, ASSET_COLUMNS.map((c) => c.col), ASSET_DIM_COUNT, assetValues) : 0;
             dayRows += assetValues.length;
@@ -1088,7 +1124,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
           const searchkeyCounts: string[] = [];
           let sn = 0;
           for (const source of SEARCHKEY_SOURCES) {
-            const termRows = await searchAll(auth, account.id, loginCustomerId, buildSearchkeyQuery(source, date));
+            const termRows = await searchAll(auth, account.id, account.loginCustomerId, buildSearchkeyQuery(source, date));
             const termValues = termRows.map((r) => searchkeyRowToValues(source, r)).filter((v): v is unknown[] => v !== null);
             assertUniqueKeys(termValues, SEARCHKEY_DIM_COUNT, `搜索词 ${source}`);
             sn += termValues.length ? await upsertBatch(SEARCHKEY_TABLE, SEARCHKEY_COLUMNS.map((c) => c.col), SEARCHKEY_DIM_COUNT, termValues) : 0;
@@ -1101,7 +1137,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
         }
         if (want("tcpa")) {
           // tCPA 日表 data.google_ads_daily_campaign_tcpa_metrics（当日实际有目标 CPA 的 Campaign）
-          const tcpaRows = await searchAll(auth, account.id, loginCustomerId, buildTcpaQuery(date));
+          const tcpaRows = await searchAll(auth, account.id, account.loginCustomerId, buildTcpaQuery(date));
           const tcpaValues = tcpaRows.map(tcpaRowToValues).filter((v): v is unknown[] => v !== null);
           const tn = tcpaValues.length ? await upsertBatch(TCPA_TABLE, TCPA_COLUMNS.map((c) => c.col), TCPA_DIM_COUNT, tcpaValues) : 0;
           tcpaUpserted += tn;

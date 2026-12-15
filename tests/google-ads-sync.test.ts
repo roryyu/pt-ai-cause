@@ -44,6 +44,7 @@ import {
   eventRowToValues,
   rowToValues,
   runGoogleAdsSync,
+  mergeManagerAccounts,
   selectSyncAccounts,
 } from "@/lib/server/integrations/google-ads-sync";
 
@@ -228,6 +229,24 @@ describe("selectSyncAccounts（客户账号筛选）", () => {
     expect(accounts.map((a) => a.id)).toEqual(["5815843411", "9418580384"]);
     expect(accounts[0]).toMatchObject({ name: "重复项", timeZone: "Asia/Manila" }); // 同 ID 后者覆盖
     expect(accounts[1]).toMatchObject({ name: "playtime-brand-001", currencyCode: "USD", timeZone: "Asia/Shanghai" });
+  });
+
+  it("多经理：账户记录所属经理；合并时同一客户只保留首个经理，结果按 ID 排序", () => {
+    const old = selectSyncAccounts([
+      { customerClient: { id: "9418580384", descriptiveName: "playtime-brand-001", manager: false, status: "ENABLED" } },
+      { customerClient: { id: "5815843411", descriptiveName: "playtime-Entertainment-001", manager: false, status: "ENABLED" } },
+    ], "3352470562");
+    const next = selectSyncAccounts([
+      { customerClient: { id: "2496010497", descriptiveName: "PT Gaming", manager: false, status: "ENABLED", timeZone: "Asia/Manila" } },
+      { customerClient: { id: "5815843411", descriptiveName: "也挂在新经理下", manager: false, status: "ENABLED" } },
+    ], "8447782295");
+    expect(next[0]).toMatchObject({ id: "2496010497", loginCustomerId: "8447782295" });
+    const merged = mergeManagerAccounts([old, next]);
+    expect(merged.map((a) => [a.id, a.loginCustomerId])).toEqual([
+      ["2496010497", "8447782295"],
+      ["5815843411", "3352470562"],
+      ["9418580384", "3352470562"],
+    ]);
   });
 
   it("status 缺省视为启用；时区缺省回退 UTC；空列表返回空", () => {

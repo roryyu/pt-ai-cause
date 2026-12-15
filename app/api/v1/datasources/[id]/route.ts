@@ -56,8 +56,8 @@ export async function PUT(
     const input = UpdateDataSourceSchema.parse(await readJson<unknown>(request));
 
     // 基于现有 config 合并更新（保留未提及字段，如 authToken；值类型限 JSON 可序列化，满足 Prisma Json 入参）
-    const config: Record<string, string | Record<string, string>> = {
-      ...((record.config ?? {}) as Record<string, string | Record<string, string>>),
+    const config: Record<string, string | string[] | Record<string, string>> = {
+      ...((record.config ?? {}) as Record<string, string | string[] | Record<string, string>>),
     };
     if (config.protocol !== "google_ads" && (input.customerId !== undefined || input.loginCustomerId !== undefined)) {
       throw new ApiError(400, "INVALID_REQUEST", "Customer ID 仅适用于 Google Ads 数据源");
@@ -66,9 +66,12 @@ export async function PUT(
       if ([input.endpoint, input.protocol, input.authType, input.authToken, input.apiKeyHeader, input.headers, input.propertyId].some((v) => v !== undefined)) {
         throw new ApiError(400, "INVALID_REQUEST", "Google Ads 仅支持修改名称、客户 ID 和经理 ID，使用固定官方 endpoint 与服务端 ADC");
       }
+      // 保留同步用的经理账户列表（页面只编辑默认经理；改默认经理时新值排在列表首位）；
+      // 清空经理 ID（改为单账户模式）时列表一并清空
       const next = googleAdsSourceConfig(
         input.customerId ?? config.customerId as string | undefined,
         input.loginCustomerId ?? config.loginCustomerId as string | undefined,
+        input.loginCustomerId === "" ? undefined : (record.config as { loginCustomerIds?: string[] } | null)?.loginCustomerIds,
       );
       for (const key of Object.keys(config)) delete config[key];
       Object.assign(config, next);

@@ -286,6 +286,18 @@ describe("更新数据源认证配置 PUT /api/v1/datasources/[id]", () => {
     expect(vi.mocked(prisma.dataSource.update).mock.calls[0]![0].data.config).toEqual(googleAdsSourceConfig("1234567891"));
   });
 
+  it("Google Ads 多经理：保存客户 ID 时保留经理列表，改默认经理排在首位，清空经理时列表一并清空", async () => {
+    const multi = googleAdsSourceConfig("1234567890", "3352470562", ["3352470562", "8447782295"]);
+    expect(multi).toMatchObject({ loginCustomerId: "3352470562", loginCustomerIds: ["3352470562", "8447782295"] });
+    vi.mocked(prisma.dataSource.findUnique).mockResolvedValue({ ...apiRecord, config: multi } as never);
+    expect((await put(apiRecord.id, { customerId: "1234567891" })).status).toBe(200);
+    expect(vi.mocked(prisma.dataSource.update).mock.calls[0]![0].data.config).toMatchObject({ customerId: "1234567891", loginCustomerIds: ["3352470562", "8447782295"] });
+    expect((await put(apiRecord.id, { loginCustomerId: "8447782295" })).status).toBe(200);
+    expect(vi.mocked(prisma.dataSource.update).mock.calls[1]![0].data.config).toMatchObject({ loginCustomerId: "8447782295", loginCustomerIds: ["8447782295", "3352470562"] });
+    expect((await put(apiRecord.id, { loginCustomerId: "" })).status).toBe(200);
+    expect(vi.mocked(prisma.dataSource.update).mock.calls[2]![0].data.config).toEqual(googleAdsSourceConfig("1234567890"));
+  });
+
   it.each([{ endpoint: "https://evil.test" }, { authToken: "test" }, { protocol: "rest" }, { propertyId: "123" }])("Google Ads 拒绝改写受限配置 %j", async (body) => {
     vi.mocked(prisma.dataSource.findUnique).mockResolvedValue({ ...apiRecord, config: googleAdsSourceConfig() } as never);
     expect((await put(apiRecord.id, body)).status).toBe(400);
