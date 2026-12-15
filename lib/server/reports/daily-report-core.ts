@@ -253,6 +253,8 @@ export interface ReportMeta {
    * 第 1 页改为安装 / 注册 / 首充三张独立折线图。
    */
   costMetrics?: boolean;
+  /** 报告综述正文（大模型生成或规则兜底，见 report-summary.ts）；缺省用规则综述第一条 */
+  summary?: string;
 }
 
 const int = (v: number) => Math.round(v).toLocaleString("en-US");
@@ -385,7 +387,7 @@ export function renderDailyReportHtml(r: DailyReport, meta: ReportMeta): string 
   const metricNames = withCost ? "安装 / 注册 / 首充 / 花费" : "安装 / 注册 / 首充";
   const colCount = withCost ? 6 : 4;
 
-  const overview = buildOverview(r, meta);
+  const summary = meta.summary ?? buildOverview(r, meta)[0] ?? "";
   const chart1 = renderLineChart({
     labels,
     height: 260,
@@ -463,8 +465,7 @@ export function renderDailyReportHtml(r: DailyReport, meta: ReportMeta): string 
   .subtitle b { color: ${PALETTE.navy}; }
   .overview { background: #F4F7FA; border-left: 3px solid ${PALETTE.blue}; padding: 7px 12px 7px 12px; margin: 0 0 5mm; }
   .overview .ov-title { font-size: 10px; font-weight: 800; letter-spacing: .04em; color: ${PALETTE.blue}; margin-bottom: 3px; }
-  .overview ul { margin: 0; padding-left: 14px; }
-  .overview li { font-size: 10px; line-height: 1.55; color: ${PALETTE.navy}; }
+  .overview p { margin: 0; font-size: 10.5px; line-height: 1.6; color: ${PALETTE.navy}; }
   .kpis { display: grid; grid-template-columns: repeat(${withCost ? 5 : 3}, 1fr); gap: 0; border-top: 2px solid ${PALETTE.navy}; border-bottom: 1px solid ${PALETTE.line}; margin-bottom: 7mm; }
   .kpi { padding: 10px 10px 9px; border-right: 1px solid ${PALETTE.line}; }
   .kpi:last-child { border-right: 0; }
@@ -518,7 +519,7 @@ export function renderDailyReportHtml(r: DailyReport, meta: ReportMeta): string 
   ${header(1)}
   <h1>${title}</h1>
   <p class="subtitle">统计周期 <b>${period}</b>（近 14 天）· 对比周期 ${prevPeriod} · 范围：${r.campaignCount} 个${escapeXml(meta.scopeLabel)}</p>
-  <div class="overview"><div class="ov-title">报告综述</div><ul>${overview.map((l) => `<li>${escapeXml(l)}</li>`).join("")}</ul></div>
+  <div class="overview"><div class="ov-title">报告综述</div><p>${escapeXml(summary)}</p></div>
   <div class="kpis">
     ${kpiTile("安装", int(tc.installs), changeRate(tc.installs, tp.installs))}
     ${kpiTile("注册", int(tc.registers), changeRate(tc.registers, tp.registers))}

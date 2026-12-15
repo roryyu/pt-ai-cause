@@ -253,11 +253,11 @@ describe("报告综述 buildOverview", () => {
     expect(buildOverview(assembleDailyReport("2026-12-13", [], []), { unitLabel: "渠道" })).toEqual(["统计周期内没有有数据的渠道。"]);
   });
 
-  it("综述渲染在 PDF 第 1 页（HTML 转义）", () => {
-    const html = renderDailyReportHtml(r, META);
-    expect(html).toContain('<div class="overview"><div class="ov-title">报告综述</div>');
-    expect(html).toContain("<li>首充主要来自 大计划（40，100%）；花费最高的是 大计划（$200，67%）。</li>");
+  it("综述渲染在 PDF 第 1 页：传入的综述（HTML 转义），缺省用规则综述第一条", () => {
+    const html = renderDailyReportHtml(r, { ...META, summary: "首充 <大涨> & 值得关注" });
+    expect(html).toContain('<div class="overview"><div class="ov-title">报告综述</div><p>首充 &lt;大涨&gt; &amp; 值得关注</p></div>');
     expect(html.indexOf("报告综述")).toBeLessThan(html.indexOf('class="kpis"'));
+    expect(renderDailyReportHtml(r, META)).toContain(`<p>${buildOverview(r, {})[0]!.replace(/&/g, "&amp;")}</p>`);
   });
 });
 

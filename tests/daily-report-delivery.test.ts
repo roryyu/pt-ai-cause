@@ -18,6 +18,7 @@ import {
   parseRecipients,
   reportUuid,
   sendDailyReports,
+  summaryLog,
   type LarkReportClient,
   type ReportWithPdf,
 } from "@/lib/server/reports/daily-report-delivery";
@@ -29,8 +30,8 @@ const googleReport = assembleDailyReport("2026-12-13", campaigns, [
 ]);
 const adjustReport = assembleDailyReport("2026-12-13", campaigns, []);
 const reports: ReportWithPdf[] = [
-  { kind: "google", report: googleReport, html: "", fileName: "google-ads-daily-2026-12-13.pdf", pdf: new Uint8Array([1]), overview: ["G 综述第一条", "G 综述第二条"] },
-  { kind: "adjust", report: adjustReport, html: "", fileName: "adjust-daily-2026-12-13.pdf", pdf: new Uint8Array([2]), overview: ["A 综述"] },
+  { kind: "google", report: googleReport, html: "", fileName: "google-ads-daily-2026-12-13.pdf", pdf: new Uint8Array([1]), summary: { text: "G 综述正文。", source: "ai" } },
+  { kind: "adjust", report: adjustReport, html: "", fileName: "adjust-daily-2026-12-13.pdf", pdf: new Uint8Array([2]), summary: { text: "A 综述正文。", source: "rule", reason: "模型调用超时（60s）" } },
 ];
 const both = ["google", "adjust"] as const;
 
@@ -76,16 +77,17 @@ describe("基础函数", () => {
       "统计周期：2026-11-30 ~ 2026-12-13（近 14 天），对比 2026-11-16 ~ 2026-11-29；范围：1 个运行中 Campaign",
       "",
       "报告综述：",
-      "· G 综述第一条",
-      "· G 综述第二条",
+      "G 综述正文。",
       "",
       "详见下方 PDF 报告。",
     ]);
     const a = buildReportText(reports[1]!);
     expect(a).toContain("【Adjust 投放日报】");
     expect(a).toContain("范围：1 个渠道（已排除 Google 渠道）");
-    expect(a).toContain("· A 综述");
+    expect(a).toContain("报告综述：\nA 综述正文。");
     expect(a).not.toContain("G 综述");
+    expect(summaryLog(reports[0]!)).toBe("Google Ads 综述：大模型生成");
+    expect(summaryLog(reports[1]!)).toBe("Adjust 综述：规则兜底（模型调用超时（60s））");
   });
 });
 

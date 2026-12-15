@@ -4,7 +4,8 @@
  * 职责边界：Decision 经 Lark 发「转化率告警」，Cause 经 Lark 发「数据分析日报」，两边各自持有 Lark 客户端与凭据。
  *
  * 投递流程（定时脚本 scripts/send-daily-reports.ts 与管理页「立即发送」共用 runDailyReportDelivery）：
- *   1. 按收件人订阅的报告（Google Ads / Adjust）只生成需要的报表（HTML → PDF）
+ *   1. 按收件人订阅的报告（Google Ads / Adjust）只生成需要的报表：取数 → 大模型生成约 100 字综述
+ *      （report-summary.ts，失败时规则兜底）→ 综述拼入 HTML → PDF
  *   2. 每个收件人私聊，按订阅的报告逐份发送：该报告的综述文字 + 该报告 PDF
  *      （Google Ads 一条综述 + PDF，Adjust 一条综述 + PDF；综述与 PDF 第 1 页「报告综述」一致）
  *   3. 成功后在 .deliveries/lark-reports/<日期>/ 落标记文件，同日重跑跳过已送达的收件人（force 强制重发）
@@ -17,12 +18,16 @@ import { join } from "node:path";
 import { z } from "zod";
 import { ApiError } from "@/lib/server/api-error";
 import type { createLarkClient } from "@/lib/server/integrations/lark";
-import { adjustOverview, loadAdjustDailyReport, renderAdjustDailyReportHtml } from "./adjust-daily-report";
+import { ADJUST_LAYOUT, loadAdjustDailyReport, renderAdjustDailyReportHtml } from "./adjust-daily-report";
 import type { DailyReport } from "./daily-report-core";
-import { googleAdsOverview, loadGoogleAdsDailyReport, renderGoogleAdsDailyReportHtml } from "./google-ads-daily-report";
+import { GOOGLE_ADS_LAYOUT, loadGoogleAdsDailyReport, renderGoogleAdsDailyReportHtml } from "./google-ads-daily-report";
+import { summarizeReport, type ReportSummary } from "./report-summary";
 
 /** 标记文件根目录（服务器上 .deliveries 为持久化 bind mount） */
 export const DEFAULT_MARKER_DIR = join(process.cwd(), ".deliveries", "lark-reports");
+
+/** 报告标题（PDF、综述输入与 Lark 文字消息共用） */
+const REPORT_TITLES: Record<ReportKind, string> = { google: "Google Ads 投放日报", adjust: "Adjust 投放日报" };
 
 /** 报告种类（发送顺序即此顺序） */
 export const REPORT_KINDS = ["google", "adjust"] as const;
@@ -43,8 +48,8 @@ export interface BuiltReport {
   report: DailyReport;
   html: string;
   fileName: string;
-  /** 报告综述（Lark 文字消息正文，与 PDF 第 1 页一致） */
-  overview: string[];
+  /** 报告综述（大模型生成或规则兜底；Lark 文字消息正文，与 PDF 第 1 页一致） */
+  summary: ReportSummary;
 }
 
 /** 一份待发送的报表（含 PDF 字节） */
@@ -52,18 +57,35 @@ export interface ReportWithPdf extends BuiltReport {
   pdf: Uint8Array;
 }
 
-/** 取数并渲染指定的报表（缺省两份），按 REPORT_KINDS 顺序返回 */
-export async function buildDailyReports(endDate: string, kinds: readonly ReportKind[] = REPORT_KINDS): Promise<BuiltReport[]> {
-  const out: BuiltReport[] = [];
+/** 综述来源日志：AI 生成或规则兜底（附原因） */
+export function summaryLog(b: Pick<BuiltReport, "kind" | "summary">): string {
+  return b.summary.source === "ai"
+    ? `${REPORT_LABELS[b.kind]} 综述：大模型生成`
+    : `${REPORT_LABELS[b.kind]} 综述：规则兜底（${b.summary.reason ?? "未知原因"}）`;
+}
+
+/** 取数、生成综述并渲染指定的报表（缺省两份），按 REPORT_KINDS 顺序返回；两份报告并行生成 */
+export async function buildDailyReports(
+  endDate: string,
+  kinds: readonly ReportKind[] = REPORT_KINDS,
+  summarize: typeof summarizeReport = summarizeReport,
+): Promise<BuiltReport[]> {
+  const jobs: Array<Promise<BuiltReport>> = [];
   if (kinds.includes("google")) {
-    const report = await loadGoogleAdsDailyReport(endDate);
-    out.push({ kind: "google", report, html: renderGoogleAdsDailyReportHtml(report), fileName: `google-ads-daily-${endDate}.pdf`, overview: googleAdsOverview(report) });
+    jobs.push((async () => {
+      const report = await loadGoogleAdsDailyReport(endDate);
+      const summary = await summarize(REPORT_TITLES.google, report, GOOGLE_ADS_LAYOUT);
+      return { kind: "google", report, summary, html: renderGoogleAdsDailyReportHtml(report, summary.text), fileName: `google-ads-daily-${endDate}.pdf` };
+    })());
   }
   if (kinds.includes("adjust")) {
-    const report = await loadAdjustDailyReport(endDate);
-    out.push({ kind: "adjust", report, html: renderAdjustDailyReportHtml(report), fileName: `adjust-daily-${endDate}.pdf`, overview: adjustOverview(report) });
+    jobs.push((async () => {
+      const report = await loadAdjustDailyReport(endDate);
+      const summary = await summarize(REPORT_TITLES.adjust, report, ADJUST_LAYOUT);
+      return { kind: "adjust", report, summary, html: renderAdjustDailyReportHtml(report, summary.text), fileName: `adjust-daily-${endDate}.pdf` };
+    })());
   }
-  return out;
+  return Promise.all(jobs);
 }
 
 /** 规范化邮箱（去空白、转小写）并校验，非法时抛 400 */
@@ -87,21 +109,20 @@ export function reportUuid(...parts: string[]): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
 }
 
-const REPORT_TITLES: Record<ReportKind, string> = { google: "Google Ads 投放日报", adjust: "Adjust 投放日报" };
 const SCOPE_TEXT: Record<ReportKind, (r: DailyReport) => string> = {
   google: (r) => `${r.campaignCount} 个运行中 Campaign`,
   adjust: (r) => `${r.campaignCount} 个渠道（已排除 Google 渠道）`,
 };
 
 /** 单份报告的 Lark 文字消息：标题 + 统计周期 + 报告综述（紧接着发送该报告 PDF） */
-export function buildReportText(b: Pick<BuiltReport, "kind" | "report" | "overview">): string {
+export function buildReportText(b: Pick<BuiltReport, "kind" | "report" | "summary">): string {
   const { current, previous } = b.report.windows;
   return [
     `【${REPORT_TITLES[b.kind]}】数据截至 ${b.report.endDate}`,
     `统计周期：${current.from} ~ ${current.to}（近 14 天），对比 ${previous.from} ~ ${previous.to}；范围：${SCOPE_TEXT[b.kind](b.report)}`,
     "",
     "报告综述：",
-    ...b.overview.map((l) => `· ${l}`),
+    b.summary.text,
     "",
     "详见下方 PDF 报告。",
   ].join("\n");
@@ -235,6 +256,7 @@ export async function runDailyReportDelivery(opts: RunDeliveryOptions): Promise<
   const kinds = orderedKinds(opts.targets.flatMap((t) => t.reports));
   if (!kinds.length) return sendDailyReports({ ...opts, reports: [] });
   const built = await buildDailyReports(opts.endDate, kinds);
+  for (const b of built) opts.log?.(summaryLog(b));
   const render = opts.renderPdfs ?? (await import("./pdf")).renderPdfs;
   const pdfs = await render(built.map((b) => b.html));
   return sendDailyReports({ ...opts, reports: built.map((b, i) => ({ ...b, pdf: pdfs[i]! })) });

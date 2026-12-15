@@ -41,6 +41,7 @@ try {
     await writeFile(pdfPath.replace(/\.pdf$/, ".html"), b.html, "utf8");
     await writeFile(pdfPath, pdfs[i]!);
     console.log(`✅ 已生成：${pdfPath}`);
+    console.log(`   综述（${b.summary.source === "ai" ? "大模型生成" : `规则兜底：${b.summary.reason}`}）：${b.summary.text}`);
   }
   process.exit(0);
 } catch (err) {

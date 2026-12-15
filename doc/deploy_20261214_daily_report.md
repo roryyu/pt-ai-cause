@@ -31,7 +31,9 @@
 | Google Ads | 近 14 天有数据、且最新状态为 ENABLED 的 Campaign；转化取「所有转化」口径（动作映射见 `google-ads-daily-report.ts` 的 `REPORT_EVENT_MAP`） |
 | Adjust | `adjust_daily_metrics`（全量 network）中排除名称包含「google」的渠道（忽略大小写），其余**按渠道（network）汇总**；近 14 天有数据即视为运行中 |
 
-两份报告第 1 页统计周期下方都有一段**报告综述**（按数据规则生成，不经模型，数字与报表一致）：总体指标与变化、近 7 天 vs 前 7 天趋势与峰值、首充贡献前三及占比、首充增减超过 ±20% 的行；Google Ads 另列花费最高与有花费零首充的 Campaign。
+两份报告第 1 页统计周期下方都有一段约 100 字的**报告综述**，突出最值得关注的 2–3 个数据变化。每次生成报告时经统一模型网关（`MODEL_GATEWAY_*`，与问答共用）请求大模型生成：输入为规则事实（总体指标与变化、近 7 天趋势、首充贡献集中度、±20% 增减、有花费零首充）与明细行，综述中出现的每个数字都必须原样出自输入，否则判为不合格。
+
+大模型调用失败、超过 60 秒或两次输出都不合格时，自动改用**规则兜底**（总体指标与变化一句话），报告与发送不受影响；兜底原因会打印在日志里（`… 综述：规则兜底（原因）`）。每份报告多一次模型调用，生成时间增加约 20–30 秒。
 
 每位收件人按订阅的报告逐份收到：**Google Ads 综述文字 → `google-ads-daily-<日期>.pdf`**，**Adjust 综述文字 → `adjust-daily-<日期>.pdf`**。综述文字与 PDF 第 1 页一致。
 
@@ -101,7 +103,7 @@ docker compose exec app npx tsx scripts/send-daily-reports.ts --dry-run
 docker compose exec app npx tsx scripts/send-daily-reports.ts --to me@company.com
 ```
 
-`--dry-run` 只在 `.reports/` 生成 PDF 并打印两条综述文字，用来检查中文字体和排版。`--to` 只发给指定邮箱（两份报告都发，不读写订阅表），不受 `LARK_REPORT_ENABLED` 开关限制。
+`--dry-run` 只在 `.reports/` 生成 PDF 并打印两条综述文字（标明「大模型生成」或「规则兜底」及原因），用来检查中文字体和排版。`--to` 只发给指定邮箱（两份报告都发，不读写订阅表），不受 `LARK_REPORT_ENABLED` 开关限制。
 
 也可以在管理页先只绑定自己的邮箱，点该行的「立即发送」。立即发送与定时发送走同一条链路，会忽略「当天已发送」标记强制重发，结果回写在「最近发送」列（失败时显示错误码）。一次发送需要生成 PDF，通常 5～20 秒。
 

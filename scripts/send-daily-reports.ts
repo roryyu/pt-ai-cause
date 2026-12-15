@@ -46,7 +46,7 @@ try {
     await mkdir(outDir, { recursive: true });
     for (const [i, b] of built.entries()) await writeFile(join(outDir, b.fileName), pdfs[i]!);
     console.log(`（dry-run，不发送）PDF 已写入 ${outDir}`);
-    for (const b of built) console.log(`\n──── ${b.fileName} 前的文字消息 ────\n${delivery.buildReportText(b)}`);
+    for (const b of built) console.log(`\n──── ${b.fileName} 前的文字消息（${delivery.summaryLog(b)}）────\n${delivery.buildReportText(b)}`);
     process.exit(0);
   }
 

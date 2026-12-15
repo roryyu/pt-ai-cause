@@ -15,7 +15,6 @@
 import { prisma } from "@/lib/db";
 import {
   assembleDailyReport,
-  buildOverview,
   computeWindows,
   renderDailyReportHtml,
   type DailyReport,
@@ -76,16 +75,12 @@ export async function loadAdjustDailyReport(endDate: string): Promise<DailyRepor
 }
 
 /** 综述与版式共用的口径：按渠道、无花费 */
-const ADJUST_LAYOUT = { unitLabel: "渠道", costMetrics: false } as const;
+export const ADJUST_LAYOUT = { unitLabel: "渠道", costMetrics: false } as const;
 
-/** 报告综述（PDF 第 1 页与 Lark 文字消息共用） */
-export function adjustOverview(r: DailyReport): string[] {
-  return buildOverview(r, ADJUST_LAYOUT);
-}
-
-/** 渲染 Adjust 报表 HTML */
-export function renderAdjustDailyReportHtml(r: DailyReport): string {
+/** 渲染 Adjust 报表 HTML；summary 为报告综述（缺省用规则综述） */
+export function renderAdjustDailyReportHtml(r: DailyReport, summary?: string): string {
   return renderDailyReportHtml(r, {
+    summary,
     title: "Adjust 投放日报",
     scopeLabel: "运行中渠道",
     ...ADJUST_LAYOUT,

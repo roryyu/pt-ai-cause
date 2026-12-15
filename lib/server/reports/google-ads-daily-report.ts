@@ -13,7 +13,6 @@ import { prisma } from "@/lib/db";
 import {
   assembleDailyReport,
   computeWindows,
-  buildOverview,
   renderDailyReportHtml,
   type DailyReport,
   type ReportCampaign,
@@ -121,14 +120,14 @@ export async function loadGoogleAdsDailyReport(endDate: string): Promise<GoogleA
   return { ...assembleDailyReport(endDate, reportCampaigns, reportFacts), currency: campaigns[0]?.currencyCode || "USD" };
 }
 
-/** 报告综述（PDF 第 1 页与 Lark 文字消息共用） */
-export function googleAdsOverview(r: DailyReport): string[] {
-  return buildOverview(r, {});
-}
+/** 版式：含花费指标，明细单位为 Campaign（综述生成与渲染共用） */
+export const GOOGLE_ADS_LAYOUT = {} as const;
 
-/** 渲染 Google Ads 报表 HTML */
-export function renderGoogleAdsDailyReportHtml(r: GoogleAdsDailyReport): string {
+/** 渲染 Google Ads 报表 HTML；summary 为报告综述（缺省用规则综述） */
+export function renderGoogleAdsDailyReportHtml(r: GoogleAdsDailyReport, summary?: string): string {
   return renderDailyReportHtml(r, {
+    ...GOOGLE_ADS_LAYOUT,
+    summary,
     title: "Google Ads 投放日报",
     scopeLabel: "运行中 Campaign",
     currency: r.currency,
