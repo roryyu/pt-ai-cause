@@ -51,7 +51,8 @@ describe("输出校验", () => {
 
   it("拒绝过短 / 过长", () => {
     expect(checkSummary("首充大涨。", prompt)).toMatchObject({ ok: false, reason: "综述过短（5 字）" });
-    expect(checkSummary("首充".repeat(120), prompt)).toMatchObject({ ok: false, reason: "综述过长（240 字）" });
+    expect(checkSummary("首充".repeat(150), prompt)).toMatchObject({ ok: true });
+    expect(checkSummary("首充".repeat(151), prompt)).toMatchObject({ ok: false, reason: "综述过长（302 字）" });
   });
 });
 

@@ -2,7 +2,7 @@
  * 每日报告综述：生成报告后请求大模型写一段约 100 字的综述，突出最值得关注的数据变化。
  *
  * - 输入：规则综述（buildOverview，数字与报表一致）+ 明细行（按首充排序的前 15 行与合并行）。
- * - 校验：清洗 Markdown / 换行后长度须在 30–160 字（要求 ≤120 字，留余量）；综述中出现的每个数字都必须原样出现在输入里
+ * - 校验：清洗 Markdown / 换行后长度须在 30–300 字（提示词要求 ≤120 字，部分模型实际输出 200–300 字，按上限放行）；综述中出现的每个数字都必须原样出现在输入里
  *   （≤31 的小整数除外，如「近 7 天」「12/11」），防止模型自行计算或编造数字。
  * - 兜底：模型调用失败、超时或校验不通过时，改用规则综述第一条（总体指标与变化），报告与 Lark 发送不受影响。
  * 所有模型调用经统一模型网关（lib/server/model-gateway.ts）。
@@ -13,7 +13,7 @@ import { buildOverview, type CampaignRow, type DailyReport, type MetricTotals, t
 export const SUMMARY_TIMEOUT_MS = 60_000;
 const MAX_ATTEMPTS = 2;
 const MIN_CHARS = 30;
-const MAX_CHARS = 160;
+const MAX_CHARS = 300;
 
 export type SummaryLayout = Pick<ReportMeta, "unitLabel" | "costMetrics">;
 
