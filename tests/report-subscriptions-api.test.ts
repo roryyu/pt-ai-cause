@@ -70,11 +70,20 @@ describe("列表与绑定", () => {
     expect(data.id).toMatch(/^report_sub_/);
   });
 
+  it("绑定 Lark 群会话 ID：原样入库（不转小写）", async () => {
+    db.findUnique.mockResolvedValueOnce(null);
+    db.create.mockImplementationOnce(async ({ data }) => data);
+    const res = await POST(req({ email: " oc_4b1A7b75bd1979292d679ff71bc30741 ", name: "投放群", googleReport: true, adjustReport: true }));
+    expect(res.status).toBe(201);
+    expect(db.create.mock.calls[0]![0].data).toMatchObject({ email: "oc_4b1A7b75bd1979292d679ff71bc30741", name: "投放群" });
+  });
+
   it("重复邮箱 409；两份报告都不选 400；非法邮箱 400", async () => {
     db.findUnique.mockResolvedValueOnce({ id: "s1" });
     expect((await POST(req({ email: "ceo@corp.com" }))).status).toBe(409);
     expect((await POST(req({ email: "ceo@corp.com", googleReport: false, adjustReport: false }))).status).toBe(400);
     expect((await POST(req({ email: "not-email" }))).status).toBe(400);
+    expect((await POST(req({ email: "oc_" }))).status).toBe(400);
     expect(db.create).not.toHaveBeenCalled();
   });
 });

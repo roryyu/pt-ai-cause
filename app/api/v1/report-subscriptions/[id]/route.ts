@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { ApiError, handleApiError, ok, readJson, requireActor } from "@/lib/server/api-runtime";
-import { normalizeEmail } from "@/lib/server/reports/daily-report-delivery";
+import { normalizeRecipient } from "@/lib/server/reports/daily-report-delivery";
 import { SUBSCRIPTION_SELECT } from "@/lib/server/reports/report-subscriptions";
 
 export const runtime = "nodejs";
@@ -26,7 +26,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     const current = await prisma.reportSubscription.findUnique({ where: { id }, select: { email: true, googleReport: true, adjustReport: true } });
     if (!current) throw new ApiError(404, "REPORT_SUBSCRIPTION_NOT_FOUND", "订阅不存在或已删除");
 
-    const email = input.email === undefined ? undefined : normalizeEmail(input.email);
+    const email = input.email === undefined ? undefined : normalizeRecipient(input.email);
     if (email && email !== current.email && (await prisma.reportSubscription.findUnique({ where: { email }, select: { id: true } }))) {
       throw new ApiError(409, "REPORT_SUBSCRIPTION_EXISTS", `${email} 已绑定`);
     }

@@ -66,6 +66,25 @@ describe("Lark 应用机器人客户端", () => {
     expect(fetcher.mock.calls[3]![0]).toContain("/im/v1/messages");
   });
 
+  it("群 ID（oc_）：不查通讯录，按 chat_id 直接发到群里（文本与文件）", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(token()).mockImplementation(async () => sent());
+    const client = createLarkClient(credentials, fetcher);
+    expect(await client.sendText({ ...input, email: " oc_group01 " })).toEqual({ messageId: "om_fixture" });
+    expect(await client.sendFile({ email: "oc_group01", fileKey: "file_k", uuid: "b".repeat(36) })).toEqual({ messageId: "om_fixture" });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher.mock.calls[1]![0]).toBe("https://open.larksuite.com/open-apis/im/v1/messages?receive_id_type=chat_id");
+    expect(JSON.parse(fetcher.mock.calls[1]![1]!.body as string)).toMatchObject({ receive_id: "oc_group01", msg_type: "text" });
+    expect(JSON.parse(fetcher.mock.calls[2]![1]!.body as string)).toMatchObject({ receive_id: "oc_group01", msg_type: "file", content: JSON.stringify({ file_key: "file_k" }) });
+  });
+
+  it("机器人不在群里 → 不可重试错误，提示把机器人拉进群", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(token()).mockResolvedValueOnce(json({ code: 230002, msg: "Bot is not in the chat" }, 400));
+    const err = await createLarkClient(credentials, fetcher).sendText({ ...input, email: "oc_group01" }).catch((e) => e);
+    expect(err).toMatchObject({ code: "LARK_REQUEST_FAILED", retryable: false });
+    expect(err.message).toContain("code=230002");
+    expect(err.message).toContain("把应用机器人加入群");
+  });
+
   it("企业邮箱：batch_get_id 未命中 → 遍历通讯录按 enterprise_email 匹配（大小写不敏感），通讯录映射缓存", async () => {
     const fetcher = directoryFetcher();
     const client = createLarkClient(credentials, fetcher);

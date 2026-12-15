@@ -6,7 +6,7 @@
  * 投递流程（定时脚本 scripts/send-daily-reports.ts 与管理页「立即发送」共用 runDailyReportDelivery）：
  *   1. 按收件人订阅的报告（Google Ads / Adjust）只生成需要的报表：取数 → 大模型生成约 100 字综述
  *      （report-summary.ts，失败时规则兜底）→ 综述拼入 HTML → PDF
- *   2. 每个收件人私聊，按订阅的报告逐份发送：该报告的综述文字 + 该报告 PDF
+ *   2. 每个收件人（邮箱私聊，或 oc_ 开头的群 ID 发到群里），按订阅的报告逐份发送：该报告的综述文字 + 该报告 PDF
  *      （Google Ads 一条综述 + PDF，Adjust 一条综述 + PDF；综述与 PDF 第 1 页「报告综述」一致）
  *   3. 成功后在 .deliveries/lark-reports/<日期>/ 落标记文件，同日重跑跳过已送达的收件人（force 强制重发）
  * 去重：每条消息的 uuid 由「日期 + 收件人 + 消息类型」确定性生成，失败重试复用同一 uuid，
@@ -17,7 +17,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { ApiError } from "@/lib/server/api-error";
-import type { createLarkClient } from "@/lib/server/integrations/lark";
+import { isChatId, type createLarkClient } from "@/lib/server/integrations/lark";
 import { ADJUST_LAYOUT, loadAdjustDailyReport, renderAdjustDailyReportHtml } from "./adjust-daily-report";
 import type { DailyReport } from "./daily-report-core";
 import { GOOGLE_ADS_LAYOUT, loadGoogleAdsDailyReport, renderGoogleAdsDailyReportHtml } from "./google-ads-daily-report";
@@ -88,19 +88,23 @@ export async function buildDailyReports(
   return Promise.all(jobs);
 }
 
-/** 规范化邮箱（去空白、转小写）并校验，非法时抛 400 */
-export function normalizeEmail(raw: string): string {
-  const email = raw.trim().toLowerCase();
-  if (!z.email().safeParse(email).success) throw new ApiError(400, "LARK_REPORT_RECIPIENT_INVALID", `收件人邮箱格式不正确：${raw}`);
+/** 规范化收件人：Lark 群 ID（oc_ 开头）原样保留；邮箱去空白、转小写并校验。非法时抛 400 */
+export function normalizeRecipient(raw: string): string {
+  const value = raw.trim();
+  if (isChatId(value)) return value;
+  const email = value.toLowerCase();
+  if (!z.email().safeParse(email).success) {
+    throw new ApiError(400, "LARK_REPORT_RECIPIENT_INVALID", `收件人须为邮箱或 Lark 群 ID（oc_ 开头）：${raw}`);
+  }
   return email;
 }
 
-/** 解析逗号/分号/空白分隔的收件人邮箱：去重、转小写，非法邮箱直接报错（配置错误不应静默忽略） */
+/** 解析逗号/分号/空白分隔的收件人（邮箱或群 ID）：去重，非法项直接报错（配置错误不应静默忽略） */
 export function parseRecipients(raw: string | undefined): string[] {
-  const list = (raw ?? "").split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
-  const bad = list.filter((e) => !z.email().safeParse(e).success);
-  if (bad.length) throw new ApiError(400, "LARK_REPORT_RECIPIENT_INVALID", `收件人邮箱格式不正确：${bad.join(", ")}`);
-  return [...new Set(list)];
+  const list = (raw ?? "").split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
+  const bad = list.filter((e) => !isChatId(e) && !z.email().safeParse(e.toLowerCase()).success);
+  if (bad.length) throw new ApiError(400, "LARK_REPORT_RECIPIENT_INVALID", `收件人须为邮箱或 Lark 群 ID（oc_ 开头）：${bad.join(", ")}`);
+  return [...new Set(list.map(normalizeRecipient))];
 }
 
 /** 确定性 uuid（36 位，8-4-4-4-12 形态），同一输入重试时 Lark 可去重 */

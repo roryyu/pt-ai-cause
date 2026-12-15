@@ -3,7 +3,7 @@ import { prisma } from "@/lib/db";
 import { env } from "@/lib/env";
 import { ApiError, handleApiError, ok, readJson, requireActor } from "@/lib/server/api-runtime";
 import { newId } from "@/lib/server/ids";
-import { normalizeEmail } from "@/lib/server/reports/daily-report-delivery";
+import { normalizeRecipient } from "@/lib/server/reports/daily-report-delivery";
 import { SUBSCRIPTION_SELECT } from "@/lib/server/reports/report-subscriptions";
 
 export const runtime = "nodejs";
@@ -11,7 +11,7 @@ export const runtime = "nodejs";
 /** 新增订阅：企业邮箱 + 订阅的报告（至少一份） */
 const CreateSubscriptionSchema = z
   .object({
-    email: z.string().min(1, "邮箱不能为空").max(254),
+    email: z.string().min(1, "邮箱或群 ID 不能为空").max(254),
     name: z.string().trim().max(100).default(""),
     googleReport: z.boolean().default(true),
     adjustReport: z.boolean().default(true),
@@ -45,7 +45,7 @@ export async function POST(request: Request) {
   try {
     const actor = await requireActor(request);
     const input = CreateSubscriptionSchema.parse(await readJson<unknown>(request));
-    const email = normalizeEmail(input.email);
+    const email = normalizeRecipient(input.email);
     if (await prisma.reportSubscription.findUnique({ where: { email }, select: { id: true } })) {
       throw new ApiError(409, "REPORT_SUBSCRIPTION_EXISTS", `${email} 已绑定`);
     }

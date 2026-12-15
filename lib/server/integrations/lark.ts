@@ -7,7 +7,8 @@ import { ApiError } from "@/lib/server/api-error";
  * 复制自 pt-ai-decision（lib/server/integrations/lark.ts）：Decision 用它发告警，Cause 用它发数据分析日报，
  * 两边各自持有一份、各自配置应用凭据，职责互不耦合。Cause 在原有能力上新增文件上传与文件消息（PDF 日报）。
  *
- * 收件人按邮箱配置，发送前统一解析为 open_id，再以 receive_id_type=open_id 私聊：
+ * 收件人可以是群会话 ID（oc_ 开头）：以 receive_id_type=chat_id 直接发到群里，不查通讯录，只需机器人已在群内。
+ * 其余收件人按邮箱配置，发送前统一解析为 open_id，再以 receive_id_type=open_id 私聊：
  * 1. 账号邮箱 / 成员联系邮箱：POST /contact/v3/users/batch_get_id（emails）直接换 open_id；
  * 2. 企业邮箱（Lark Mail enterprise_email）：batch_get_id 不支持，未命中时读取应用的通讯录数据范围（/contact/v3/scopes）：
  *    授权部门及其子部门走 users/find_by_department，单独授权的成员走 users/batch，按 enterprise_email 与 email 匹配同一条成员记录。
@@ -88,12 +89,21 @@ function larkError(status: number, code?: number, requestId?: string | null, pat
   const where = path ? `${path.split("?")[0]} ` : "";
   const scopeHint = code === CODE_SCOPE_DENIED
     ? `；应用缺少权限${scopes.length ? `（任选其一：${scopes.join(" / ")}）` : ""}，请在 Lark 开发者后台开通并发布新版本`
-    : "";
+    : code !== undefined && CHAT_HINTS[code] ? `；${CHAT_HINTS[code]}` : "";
   return new ApiError(retryable ? 503 : 400, "LARK_REQUEST_FAILED",
     `Lark 请求失败：${where}HTTP ${status}，code=${code ?? "unknown"}${safeId}${scopeHint}`, retryable);
 }
 
 const normalizeEmail = (email: string) => email.trim().toLowerCase();
+
+/** 群会话 ID（chat_id）：oc_ 开头 */
+export const isChatId = (value: string) => /^oc_[A-Za-z0-9]+$/.test(value.trim());
+
+/** 发群消息常见失败的处理提示 */
+const CHAT_HINTS: Record<number, string> = {
+  230002: "机器人不在该群：请在群设置里把应用机器人加入群后重试",
+  230006: "应用未启用机器人能力：请在 Lark 开发者后台开启机器人并发布新版本",
+};
 
 /** 通讯录映射：邮箱（企业邮箱/联系邮箱）→ open_id；同一邮箱对应多个成员时记为歧义。 */
 type Directory = { byEmail: Map<string, string>; ambiguous: Set<string>; loadedAt: number };
@@ -292,15 +302,20 @@ export function createLarkClient(config: { appId: string; appSecret: string }, f
   }
 
   /** 以 open_id 私聊发送任意类型消息，返回 message_id。 */
-  async function sendMessage(openId: string, msgType: "text" | "file", content: unknown, uuid: string): Promise<string> {
-    const result = messageSchema.safeParse(await request("POST", "/im/v1/messages?receive_id_type=open_id", {
-      receive_id: openId,
+  async function sendMessage(to: { type: "open_id" | "chat_id"; id: string }, msgType: "text" | "file", content: unknown, uuid: string): Promise<string> {
+    const result = messageSchema.safeParse(await request("POST", `/im/v1/messages?receive_id_type=${to.type}`, {
+      receive_id: to.id,
       msg_type: msgType,
       content: JSON.stringify(content),
       uuid,
     }, await token()));
     if (!result.success) throw new ApiError(503, "LARK_INVALID_MESSAGE_RESPONSE", "Lark 未返回 message_id，发送结果可能未知", true);
     return result.data.data.message_id;
+  }
+
+  /** 收件人 → 消息接收方：群 ID 直接用 chat_id，邮箱解析为 open_id */
+  async function target(recipient: string): Promise<{ type: "open_id" | "chat_id"; id: string }> {
+    return isChatId(recipient) ? { type: "chat_id", id: recipient.trim() } : { type: "open_id", id: await resolveOpenId(recipient) };
   }
 
   return {
@@ -318,14 +333,15 @@ export function createLarkClient(config: { appId: string; appSecret: string }, f
       if (!result.success) throw new ApiError(503, "LARK_INVALID_FILE_RESPONSE", "Lark 未返回 file_key", true);
       return result.data.data.file_key;
     },
-    /** 向邮箱对应成员私聊发送已上传的文件。 */
-    async sendFile(input: { email: string; fileKey: string; uuid: string }): Promise<{ messageId: string; openId: string }> {
-      const openId = await resolveOpenId(input.email);
-      return { messageId: await sendMessage(openId, "file", { file_key: input.fileKey }, input.uuid), openId };
+    /** 发送已上传的文件：email 为邮箱时私聊对应成员，为群 ID（oc_）时发到群里。 */
+    async sendFile(input: { email: string; fileKey: string; uuid: string }): Promise<{ messageId: string; openId?: string }> {
+      const to = await target(input.email);
+      return { messageId: await sendMessage(to, "file", { file_key: input.fileKey }, input.uuid), ...(to.type === "open_id" ? { openId: to.id } : {}) };
     },
-    async sendText(input: { email: string; text: string; uuid: string }): Promise<{ messageId: string; openId: string }> {
-      const openId = await resolveOpenId(input.email);
-      return { messageId: await sendMessage(openId, "text", { text: input.text }, input.uuid), openId };
+    /** 发送文本：email 为邮箱时私聊对应成员，为群 ID（oc_）时发到群里。 */
+    async sendText(input: { email: string; text: string; uuid: string }): Promise<{ messageId: string; openId?: string }> {
+      const to = await target(input.email);
+      return { messageId: await sendMessage(to, "text", { text: input.text }, input.uuid), ...(to.type === "open_id" ? { openId: to.id } : {}) };
     },
   };
 }

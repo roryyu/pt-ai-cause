@@ -14,7 +14,7 @@ import { ApiError } from "@/lib/server/api-error";
 import { assembleDailyReport } from "@/lib/server/reports/daily-report-core";
 import {
   buildReportText,
-  normalizeEmail,
+  normalizeRecipient,
   parseRecipients,
   reportUuid,
   sendDailyReports,
@@ -59,8 +59,12 @@ describe("基础函数", () => {
     expect(parseRecipients(" CEO@corp.com, ceo@corp.com;cfo@corp.com\nops@corp.com ")).toEqual(["ceo@corp.com", "cfo@corp.com", "ops@corp.com"]);
     expect(parseRecipients(undefined)).toEqual([]);
     expect(() => parseRecipients("ceo@corp.com,not-an-email")).toThrow("not-an-email");
-    expect(normalizeEmail("  Boss@Corp.COM ")).toBe("boss@corp.com");
-    expect(() => normalizeEmail("boss")).toThrow(ApiError);
+    expect(normalizeRecipient("  Boss@Corp.COM ")).toBe("boss@corp.com");
+    expect(() => normalizeRecipient("boss")).toThrow(ApiError);
+    // Lark 群 ID（oc_ 开头）原样保留（不转小写），可与邮箱混填
+    expect(normalizeRecipient(" oc_4b1A7b75 ")).toBe("oc_4b1A7b75");
+    expect(parseRecipients("oc_abc123, Boss@Corp.com")).toEqual(["oc_abc123", "boss@corp.com"]);
+    expect(() => parseRecipients("oc_")).toThrow("邮箱或 Lark 群 ID");
   });
 
   it("uuid 确定性、36 位，输入不同则不同", () => {
