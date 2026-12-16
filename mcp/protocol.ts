@@ -22,7 +22,7 @@ export const askToolShape = {
   googleAdsReport: googleAdsReportScopeSchema.optional()
     .describe("按已授权 Google Ads 客户及单一广告系列查询首尾包含的明确日期范围，返回数据回执；数据来自每日同步的本地表（T+1），范围超出已同步日期时返回 incomplete"),
   googleAdsDetail: googleAdsDetailScopeSchema.optional()
-    .describe("Google Ads 明细直查（不经 LLM）：按表（daily/event/keyword/asset/searchkey/tcpa）+ 日期窗口（+ 可选账户/Campaign）逐行返回本地同步表原始明细，limit/offset 分页取全量；question 仅作记录"),
+    .describe("Google Ads 明细直查（不经 LLM）：按表（daily/event/keyword/asset/searchkey/tcpa/budget）+ 日期窗口（+ 可选账户/Campaign）逐行返回本地同步表原始明细，limit/offset 分页取全量；question 仅作记录"),
   includeTables: z.boolean().optional().describe("随结果返回本次分析的原始查询表格（tables，含列与行），供调用方直接取明细数值"),
   responseSchema: responseSchemaSpec
     .optional()
@@ -98,8 +98,8 @@ export const ASK_TOOL_DESCRIPTION = [
   "可选 responseSchema（fields: name/type/required/description）：传入后额外返回 structured.rows（从原始查询表格抽取的扁平行数组，经严格校验）；抽取失败时 structured 为 null 并附 structuredError，答案不受影响。",
   "可选 includeDailyChart：只从本次问答的已有日图和对应查询表格投影 dailyChart；明确日期报表可同时返回同次查询的逐日花费、展示、点击（googleAdsDaily）；证据不匹配时省略。",
   "可选 googleAdsReport：按已授权的单一广告系列和明确日期返回报表（数据来自每日同步本地表，T+1；超出已同步范围返回 incomplete），可随 includeDailyChart 投影，不能与 responseSchema 同用。",
-  `可选 googleAdsDetail：直接逐行返回 Google Ads 本地同步明细（不经 LLM，数值为原值）。table 取 daily 日报 / event 转化事件 / keyword 关键词 / asset 素材 / searchkey 搜索词 / tcpa Campaign 目标CPA；必填 startDate/endDate，可选 customerId、campaignIds；按主键排序，每页 limit≤${GOOGLE_ADS_DETAIL_MAX_LIMIT} 行，用返回的 nextOffset 续页直到为 null 即取全；searchkey 窗口≤${GOOGLE_ADS_SEARCHKEY_MAX_DAYS} 天。不能与 googleAdsReport、responseSchema、数据源、工作区或追问同用。`,
-  "自然语言问答同样可分析 Google Ads 全部明细表（日报/转化事件/关键词/素材/搜索词/tCPA），可选 includeTables 返回原始查询表格（MCP 单表最多 300 行）。",
+  `可选 googleAdsDetail：直接逐行返回 Google Ads 本地同步明细（不经 LLM，数值为原值）。table 取 daily 日报 / event 转化事件 / keyword 关键词 / asset 素材 / searchkey 搜索词 / tcpa Campaign 目标CPA / budget Campaign 预算；必填 startDate/endDate，可选 customerId、campaignIds；按主键排序，每页 limit≤${GOOGLE_ADS_DETAIL_MAX_LIMIT} 行，用返回的 nextOffset 续页直到为 null 即取全；searchkey 窗口≤${GOOGLE_ADS_SEARCHKEY_MAX_DAYS} 天。不能与 googleAdsReport、responseSchema、数据源、工作区或追问同用。`,
+  "自然语言问答同样可分析 Google Ads 全部明细表（日报/转化事件/关键词/素材/搜索词/tCPA/预算），可选 includeTables 返回原始查询表格（MCP 单表最多 300 行）。",
   "返回 JSON：questionId、route、answer（Markdown 全文）、chartCount、tableCount、citations、critique、elapsedMs、structured；googleAdsDetail / tables 按需出现。",
 ].join("\n");
 

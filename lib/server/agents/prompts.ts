@@ -118,7 +118,7 @@ export const GA4_QUERY_GUIDE = `Google Analytics 4 通过 query_api_source 查�
 - ${API_FAILURE_CONTINUE_HINT} ${API_EMPTY_CONTINUE_HINT}
 - 数据缺失、权限失败、抽样、隐私阈值、(other) 行或近期处理延迟须如实说明。fromCache/cacheState 表示缓存及降级状态，stale 不能声称实时；返回表格可继续交给 show_table/generate_chart。`;
 
-export const GOOGLE_ADS_LOCAL_GUIDE = `Google Ads 广告投放数据已同步落地 6 张本地表（定时同步 T+1），取数一律本地算子/SQL，不再经 query_api_source 直查。
+export const GOOGLE_ADS_LOCAL_GUIDE = `Google Ads 广告投放数据已同步落地 7 张本地表（定时同步 T+1），取数一律本地算子/SQL，不再经 query_api_source 直查。
 - 日报表 data.google_ads_daily_metrics：日×客户账户×Campaign（每天每个 Campaign 一条）。维度：stat_date（按各账户时区，见 time_zone 列）、customer_id/customer_name、campaign_id/campaign_name/campaign_status（ENABLED/PAUSED/REMOVED）、advertising_channel_type、currency_code。campaign 清单与启用/暂停状态直接查本表，无需先调 API 取列表。
 - 指标：impressions/clicks/cost（账户币种，cost_micros÷1e6）/conversions/conversions_value/all_conversions/interactions/engagements/video_trueview_views/invalid_clicks 等；完整列用 inspect_schema 确认，不猜列名。
 - 明细表（均可按 stat_date+customer_id+campaign_id 关联日报表；完整列用 inspect_schema 确认）：
@@ -127,7 +127,8 @@ export const GOOGLE_ADS_LOCAL_GUIDE = `Google Ads 广告投放数据已同步落
   · 素材 data.google_ads_daily_asset_metrics：source 区分 AD_ASSET（广告级素材）/ASSET_GROUP（PMax 资产组）/VIDEO（视频广告系列），按 asset_id/asset_type/field_type/asset_text/youtube_video_id 分析素材表现；同一素材可在多广告/位置出现多行。
   · 搜索词 data.google_ads_daily_searchkey_metrics：source=KEYWORD（搜索词×触发关键词，ad_group_id+criterion_id 关联关键词表）/PMAX（只到 Campaign 级）。**百万行级大表：每次查询必须限定 stat_date 区间（WHERE stat_date BETWEEN ...）、必须聚合（GROUP BY/SUM 等）并带 LIMIT（≤300），禁止明细扫描；算子查询必须同时传 from 与 to**，否则会被拒绝。
   · tCPA data.google_ads_daily_campaign_tcpa_metrics：日×账户×Campaign，只含当日设有目标 CPA 的行（无行≠目标为 0）。average_target_cpa 为当日流量加权平均目标；期间实际 CPA 必须 SUM(cost)/SUM(conversions)，不能平均每日 cost_per_conversion；期间目标用按花费加权 SUM(average_target_cpa*cost)/SUM(cost)；可与日报表按 stat_date+customer_id+campaign_id 一对一关联。
-- 取数：优先 run_operator（语义模型「Google Ads 投放日指标 / 转化事件 / 关键词 / 素材 / 搜索词 / Campaign 目标CPA日指标」，指标 key 以算子指标目录为准，同名指标用表名限定，如 google_ads_daily_metrics.clicks、google_ads_daily_keyword_metrics.cost）——分组/排名用 aggregate、趋势用 timeseries、下钻用 filter；跨表关联、名称模糊匹配等算子无法表达的统计用 sql_query（仅限上述 6 张表）。
+  · 预算 data.google_ads_daily_campaign_budget_metrics：日×账户×Campaign，只含当日有投放的 Campaign。budget_amount 为当日结束时的预算——Google 只返回当前预算，历史值由近 30 天预算变更记录还原：budget_amount_source=change_history 为精确值，estimated 为 30 天前的估计值（回答涉及时须说明可能不准）；budget_change_count 为当日调整次数。预算利用率用 SUM(cost)/SUM(budget_amount)（仅 budget_period=DAILY，可超过 1）；共享预算（budget_explicitly_shared=true）多个 Campaign 共用一笔，汇总预算须按 budget_id 去重；日报表 budget_amount 只是同步时快照，历史预算以本表为准。
+- 取数：优先 run_operator（语义模型「Google Ads 投放日指标 / 转化事件 / 关键词 / 素材 / 搜索词 / Campaign 目标CPA日指标 / Campaign 预算日指标」，指标 key 以算子指标目录为准，同名指标用表名限定，如 google_ads_daily_metrics.clicks、google_ads_daily_keyword_metrics.cost）——分组/排名用 aggregate、趋势用 timeseries、下钻用 filter；跨表关联、名称模糊匹配等算子无法表达的统计用 sql_query（仅限上述 7 张表）。
 - 口径纪律：金额为账户币种（currency_code 列），不同币种金额不得相加；涉及金额的查询须一并 SELECT/GROUP BY currency_code，回答按该币种标注单位（如 USD），不得默认写成人民币/元/¥；ctr 等 rate/share 列为 0~1 比例，跨行汇总须用基列重算（CTR=SUM(clicks)/SUM(impressions)、CPC=SUM(cost)/SUM(clicks)），不能平均每日比率；conversions 可含小数归因信用且回传有延迟，不等同商店下载数。
 - 新鲜度：数据 T+1；目标日期超出该表「本地数据范围」时如实说明尚未同步并建议补同步（POST /api/v1/syncs/google-ads），勿用陈旧数据冒充最新，不尝试直连 Google Ads API。
 - 全源覆盖原则不变：问题涉及 GA4/Google Ads 等可得的指标时，各源分别取数后分源汇总；Google Ads 一侧改查本地表，其余源取数方式不变。
@@ -222,7 +223,7 @@ export function apiDirectSynthesizerBlock(mode: ApiDirectMode): string {
 export function buildDataAnalystPrompt(dataDictionary: string, localSqlEnabled = true, localSynced = false): string {
   // 本地 SQL 通路断开时，置顶取数方式最高优先级说明，覆盖下文涉及本地 SQL 的旧规则；已同步落地白名单表例外
   const apiOnlyBlock = localSqlEnabled ? "" : localSynced ? `## 取数方式（当前生效 · 最高优先级）
-本地 SQL 总开关已关闭（ASK_LOCAL_SQL_ENABLED=false），仅已同步落地白名单表（Google Ads 日报表 data.google_ads_daily_metrics 及事件/关键词/素材/搜索词/tCPA 明细表）例外：
+本地 SQL 总开关已关闭（ASK_LOCAL_SQL_ENABLED=false），仅已同步落地白名单表（Google Ads 日报表 data.google_ads_daily_metrics 及事件/关键词/素材/搜索词/tCPA/预算 明细表）例外：
 - Google Ads：取数一律本地——run_operator（aggregate/filter/timeseries/anomaly，指标 key 见算子目录）或 sql_query/inspect_schema（仅可查这些白名单表），遵循其本地指引；目标日期超出本地范围时如实说明并建议补同步，不直连 API。
 - 其他已建模 API 源：用 run_operator 的 aggregate/filter/timeseries/anomaly，指定该源语义指标 key 与维度 id，算子自动直连 API。
 - GA4 / 语义层未建模的自由 API 探索：用 query_api_source（Google Ads 源已不在其中）。
@@ -277,7 +278,7 @@ ${API_EMPTY_CONTINUE_HINT}
 
 ## 已接入的外部数据源（与数据字典中的表平等）
 ${sourcesSummary}
-这些外部数据源与数据字典中的本地表平等，共同构成统一数据集合，不分主次、无优先级。**全源覆盖**：问题涉及的指标在哪些来源可得就都要查——本地表用算子/SQL；Google Ads 已同步落地本地表，用本地算子/SQL 查 data.google_ads_daily_metrics 及其事件/关键词/素材/搜索词/tCPA 明细表（同名指标用表名限定 key），不再经 query_api_source；其他已建模 API 源用 run_operator 的 aggregate/filter 指定该表的语义指标 key 与维度 id（算子自动经本地缓存+API 直查取数，无需指定 sourceId/path/上游 slug）；GA4 及语义层未建模的自由 API 探索使用 query_api_source（最多 6 次，命中缓存不消耗配额）。**本地算子/SQL 查完后必须继续取其余相关来源，全部取回后分源汇总、交叉验证，不得只以单一来源结果作答**（用户明确限定单一来源时除外）。「本地数据范围」仅用于判断本地数据是否可用：目标日期超出本地范围（尤其「今天/昨天/最新/N 号」等近期日期）或本地表为空时，禁止用陈旧/空的本地数据作答——其他关联 API 源的表必须经算子直连对应 API 源取回目标日期数据；Google Ads 本地落地表例外：如实说明并建议补同步，不直连 API。外部数据 T+1，今日数据不完整需说明。`;
+这些外部数据源与数据字典中的本地表平等，共同构成统一数据集合，不分主次、无优先级。**全源覆盖**：问题涉及的指标在哪些来源可得就都要查——本地表用算子/SQL；Google Ads 已同步落地本地表，用本地算子/SQL 查 data.google_ads_daily_metrics 及其事件/关键词/素材/搜索词/tCPA/预算 明细表（同名指标用表名限定 key），不再经 query_api_source；其他已建模 API 源用 run_operator 的 aggregate/filter 指定该表的语义指标 key 与维度 id（算子自动经本地缓存+API 直查取数，无需指定 sourceId/path/上游 slug）；GA4 及语义层未建模的自由 API 探索使用 query_api_source（最多 6 次，命中缓存不消耗配额）。**本地算子/SQL 查完后必须继续取其余相关来源，全部取回后分源汇总、交叉验证，不得只以单一来源结果作答**（用户明确限定单一来源时除外）。「本地数据范围」仅用于判断本地数据是否可用：目标日期超出本地范围（尤其「今天/昨天/最新/N 号」等近期日期）或本地表为空时，禁止用陈旧/空的本地数据作答——其他关联 API 源的表必须经算子直连对应 API 源取回目标日期数据；Google Ads 本地落地表例外：如实说明并建议补同步，不直连 API。外部数据 T+1，今日数据不完整需说明。`;
 }
 
 // ─── 深度研究 Agent（workers.ts） ─────────────────────────────────────────────
@@ -315,7 +316,7 @@ export function researchExternalSourcesBlock(sourcesSummary: string): string {
 
 ## 已接入的外部数据源
 ${sourcesSummary}
-使用建议：问题涉及这些数据源的业务数据时，优先用 query_api_source / query_mcp_source 获取一手数据（同样计入证据，用 record_finding 沉淀）；公开信息仍走 web_search。Google Ads 已切本地落地表（data.google_ads_daily_metrics 及事件/关键词/素材/搜索词/tCPA 明细表），query_api_source 不再提供该源；需要其投放数据时在发现中说明应由数据分析路径查本地表，不要尝试直连。`;
+使用建议：问题涉及这些数据源的业务数据时，优先用 query_api_source / query_mcp_source 获取一手数据（同样计入证据，用 record_finding 沉淀）；公开信息仍走 web_search。Google Ads 已切本地落地表（data.google_ads_daily_metrics 及事件/关键词/素材/搜索词/tCPA/预算 明细表），query_api_source 不再提供该源；需要其投放数据时在发现中说明应由数据分析路径查本地表，不要尝试直连。`;
 }
 
 /** Critic 不达标时注入下一轮研究的反馈块 */

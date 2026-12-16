@@ -4,9 +4,9 @@ import { z } from "zod";
  * Google Ads 本地明细直查范围（纯 zod，无服务端依赖：供 MCP 协议层与读取器共用）。
  *
  * table 取值与 Google Ads 同步落地表一一对应：
- * daily=日报表、event=转化事件、keyword=关键词、asset=素材、searchkey=搜索词、tcpa=Campaign 目标 CPA。
+ * daily=日报表、event=转化事件、keyword=关键词、asset=素材、searchkey=搜索词、tcpa=Campaign 目标 CPA、budget=Campaign 预算。
  */
-export const GOOGLE_ADS_DETAIL_TABLE_KEYS = ["daily", "event", "keyword", "asset", "searchkey", "tcpa"] as const;
+export const GOOGLE_ADS_DETAIL_TABLE_KEYS = ["daily", "event", "keyword", "asset", "searchkey", "tcpa", "budget"] as const;
 export type GoogleAdsDetailTableKey = (typeof GOOGLE_ADS_DETAIL_TABLE_KEYS)[number];
 
 /** 单次返回行数：缺省 / 上限（超出用 offset 续页） */
@@ -24,7 +24,7 @@ export const inclusiveDays = (from: string, to: string): number => Math.round((D
 
 export const googleAdsDetailScopeSchema = z.object({
   table: z.enum(GOOGLE_ADS_DETAIL_TABLE_KEYS)
-    .describe("明细表：daily 日报（日×账户×Campaign）/ event 转化事件（×转化动作）/ keyword 关键词 / asset 素材 / searchkey 搜索词 / tcpa Campaign 目标CPA"),
+    .describe("明细表：daily 日报（日×账户×Campaign）/ event 转化事件（×转化动作）/ keyword 关键词 / asset 素材 / searchkey 搜索词 / tcpa Campaign 目标CPA / budget Campaign 预算"),
   startDate: DateSchema.describe("开始日期（含，账户时区）"),
   endDate: DateSchema.describe("结束日期（含）"),
   customerId: z.string().regex(/^\d{10}$/, "customerId 须为 10 位数字").optional().describe("客户账户 ID（10 位，可选）"),

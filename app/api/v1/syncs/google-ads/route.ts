@@ -21,7 +21,7 @@ const SyncGoogleAdsSchema = z
     from: z.string().regex(ISO_DATE).optional(),
     /** 绝对区间止（YYYY-MM-DD，含端点）；须与 from 同时提供 */
     to: z.string().regex(ISO_DATE).optional(),
-    /** 只同步部分表（缺省全部）：daily / event / keyword / asset / searchkey / tcpa */
+    /** 只同步部分表（缺省全部）：daily / event / keyword / asset / searchkey / tcpa / budget */
     tables: z.array(z.enum(SYNC_TABLE_KEYS)).min(1).optional(),
     /** 只同步指定客户账号（10 位 ID，缺省全部）：新增账号回补历史时用 */
     accounts: z.array(z.string().regex(/^\d{10}$/)).min(1).optional(),
@@ -38,7 +38,8 @@ const SyncGoogleAdsSchema = z
  * 同批落事件表（×转化动作）、关键词表（data.google_ads_daily_keyword_metrics）与
  * 素材表（data.google_ads_daily_asset_metrics，含图片/视频/文案）与
  * 搜索词表（data.google_ads_daily_searchkey_metrics，搜索词×触发关键词 / PMax 搜索词）与
- * Campaign 目标 CPA 日表（data.google_ads_daily_campaign_tcpa_metrics，当日平均 tCPA + 实际 CPA）。
+ * Campaign 目标 CPA 日表（data.google_ads_daily_campaign_tcpa_metrics，当日平均 tCPA + 实际 CPA）与
+ * Campaign 预算日表（data.google_ads_daily_campaign_budget_metrics，当日预算由近 30 天变更记录还原 + 花费/利用率）。
  * 账户范围：数据源配置了经理账户（loginCustomerId / 多经理 loginCustomerIds）时，逐个经理自动枚举其下
  * 全部启用投放客户账号同步（经理下新增客户账号无需改配置）；「昨日」按各账户自己的时区计算。
  * 只回补新增账号：-d '{"from":"2026-10-01","to":"2026-12-14","accounts":["2496010497"]}' 

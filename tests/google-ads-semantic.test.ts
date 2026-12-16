@@ -1,7 +1,7 @@
 /**
  * Google Ads 语义层初始化测试（google-ads-semantic.ts）
  *
- * - 6 个模型覆盖全部 Google Ads 落地表，字段列与同步列规格/迁移一致（防口径漂移）
+ * - 7 个模型覆盖全部 Google Ads 落地表，字段列与同步列规格/迁移一致（防口径漂移）
  * - 字段满足 /semantic 界面编辑约束（id 唯一、名称/说明长度），关联关系引用的列在两表均存在
  * - 挂载幂等：按 id ON CONFLICT 更新，不先删后插；废弃指标定义清理
  */
@@ -21,7 +21,7 @@ import {
 } from "@/lib/server/integrations/google-ads-semantic";
 import {
   ASSET_COLUMNS, ASSET_TABLE, EVENT_TABLE, GOOGLE_ADS_METRICS, KEYWORD_COLUMNS, KEYWORD_TABLE,
-  SEARCHKEY_COLUMNS, SEARCHKEY_TABLE, TABLE, TCPA_COLUMNS, TCPA_TABLE,
+  SEARCHKEY_COLUMNS, SEARCHKEY_TABLE, TABLE, TCPA_COLUMNS, TCPA_TABLE, BUDGET_COLUMNS, BUDGET_TABLE,
 } from "@/lib/server/integrations/google-ads-sync";
 import { GOOGLE_ADS_LOCAL_TABLES } from "@/lib/server/operators/data-operators";
 import { DimensionFieldInputSchema, MetricFieldInputSchema, assertFieldIdsUnique } from "@/lib/server/semantic/model-store";
@@ -46,6 +46,7 @@ const TABLE_COLUMNS: Record<string, Set<string>> = {
   [ASSET_TABLE]: new Set(ASSET_COLUMNS.map((c) => c.col)),
   [SEARCHKEY_TABLE]: new Set(SEARCHKEY_COLUMNS.map((c) => c.col)),
   [TCPA_TABLE]: new Set(TCPA_COLUMNS.map((c) => c.col)),
+  [BUDGET_TABLE]: new Set(BUDGET_COLUMNS.map((c) => c.col)),
 };
 
 beforeEach(() => {
@@ -54,10 +55,10 @@ beforeEach(() => {
 });
 
 describe("Google Ads 语义模型定义", () => {
-  it("覆盖全部 6 张落地表，与 /ask 白名单一致，模型 id 唯一", () => {
+  it("覆盖全部 7 张落地表，与 /ask 白名单一致，模型 id 唯一", () => {
     const tables = GOOGLE_ADS_SEMANTIC_MODELS.map((m) => m.tableRef.split(".")[1]);
     expect(tables.sort()).toEqual([...GOOGLE_ADS_LOCAL_TABLES].sort());
-    expect(new Set(GOOGLE_ADS_SEMANTIC_MODELS.map((m) => m.id)).size).toBe(6);
+    expect(new Set(GOOGLE_ADS_SEMANTIC_MODELS.map((m) => m.id)).size).toBe(7);
   });
 
   it("迁移解析可用（防止列集合为空导致断言失效）", () => {
@@ -97,6 +98,9 @@ describe("Google Ads 语义模型定义", () => {
     const defs = new Map(GOOGLE_ADS_METRIC_DEFINITIONS.map(([id, , , formula]) => [id, formula]));
     expect(defs.get("metric_gads_tcpa_actual")).toBe("SUM(cost) / SUM(conversions)");
     expect(defs.get("metric_gads_tcpa_target")).toContain("average_target_cpa * cost");
+    const budget = GOOGLE_ADS_SEMANTIC_MODELS.find((m) => m.tableRef === BUDGET_TABLE)!;
+    expect(budget.description).toContain("budget_amount_source");
+    expect(defs.get("metric_gads_budget_utilization")).toContain("SUM(cost) / SUM(budget_amount)");
   });
 
   it("搜索词模型声明大表查询约束", () => {
@@ -107,11 +111,11 @@ describe("Google Ads 语义模型定义", () => {
 });
 
 describe("mountGoogleAdsSemanticLayer 幂等挂载", () => {
-  it("按 id ON CONFLICT 更新 6 个模型与全部指标定义，不删除语义模型", async () => {
+  it("按 id ON CONFLICT 更新 7 个模型与全部指标定义，不删除语义模型", async () => {
     const result = await mountGoogleAdsSemanticLayer({ dataSourceId: "data_source_gads" });
     const calls = prismaMock.$executeRawUnsafe.mock.calls as unknown as Array<[string, ...unknown[]]>;
     const modelUpserts = calls.filter(([sql]) => sql.includes("INSERT INTO cause.semantic_models"));
-    expect(modelUpserts).toHaveLength(6);
+    expect(modelUpserts).toHaveLength(7);
     for (const [sql, id, , sourceId, tableRef, fields] of modelUpserts) {
       expect(sql).toContain("ON CONFLICT (id) DO UPDATE");
       expect(sourceId).toBe("data_source_gads");

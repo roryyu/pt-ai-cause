@@ -62,6 +62,7 @@ const GOOGLE_ADS_SQL_TABLES_HINT = [
   "google_ads_daily_asset_metrics(素材，source=AD_ASSET/ASSET_GROUP/VIDEO；asset_id,asset_type,field_type,asset_text,youtube_video_id,performance_label,impressions,clicks,cost,conversions 等)",
   "google_ads_daily_searchkey_metrics(搜索词，百万行级大表——必须 WHERE 限定 stat_date、聚合并 LIMIT≤300；source,search_term,keyword_text,criterion_id,ad_group_id,impressions,clicks,cost,conversions 等)",
   "google_ads_daily_campaign_tcpa_metrics(Campaign 目标 CPA，仅当日设有 tCPA 的行；average_target_cpa 为当日加权平均目标，cost,conversions,cost_per_conversion；期间实际 CPA=SUM(cost)/SUM(conversions))",
+  "google_ads_daily_campaign_budget_metrics(Campaign 每日预算，当日有投放的 Campaign；budget_amount 为当日结束时预算，budget_amount_source=change_history 精确/estimated 为 30 天前估计值，budget_id,budget_period,budget_explicitly_shared,cost,budget_utilization,search_budget_lost_impression_share；期间利用率=SUM(cost)/SUM(budget_amount)，共享预算不能按 Campaign 相加)",
   "明细表均按 stat_date+customer_id+campaign_id 关联 google_ads_daily_metrics",
 ].join("、");
 
@@ -341,7 +342,7 @@ export function createInspectSchemaTool(ctx: AgentRunContext) {
     },
     {
       name: "inspect_schema",
-      description: "查看 data schema 的表结构：不传 table 返回所有可见表概览；传 table 返回该表列名与类型。本地 SQL 总开关关闭时仅可见已同步落地表（Google Ads 日报表与事件/关键词/素材/搜索词/tCPA 明细表）。",
+      description: "查看 data schema 的表结构：不传 table 返回所有可见表概览；传 table 返回该表列名与类型。本地 SQL 总开关关闭时仅可见已同步落地表（Google Ads 日报表与事件/关键词/素材/搜索词/tCPA/预算 明细表）。",
       schema: z.object({
         table: z.string().optional().describe("表名（可选），如 daily_metrics"),
       }),
@@ -957,6 +958,6 @@ export async function runtimeTablesHint(): Promise<string> {
   // 本地 SQL 通路断开：字典置顶横幅，本地表仅供结构参考，取数一律经 API 数据源；已同步落地白名单表例外
   const banner = env.ASK_LOCAL_SQL_ENABLED
     ? ""
-    : "⚠️ 本地 SQL 查询已停用（ASK_LOCAL_SQL_ENABLED=false）：除已同步落地白名单表（Google Ads 日报表与事件/关键词/素材/搜索词/tCPA 明细表 data.google_ads_daily_*，可用 sql_query/本地算子查询）外，下列本地表仅供结构参考、不可查询；取数一律经 API 数据源——其他已建模 API 源用 run_operator（aggregate/filter/timeseries/anomaly 自动直连 API），GA4 用 query_api_source。\n";
+    : "⚠️ 本地 SQL 查询已停用（ASK_LOCAL_SQL_ENABLED=false）：除已同步落地白名单表（Google Ads 日报表与事件/关键词/素材/搜索词/tCPA/预算 明细表 data.google_ads_daily_*，可用 sql_query/本地算子查询）外，下列本地表仅供结构参考、不可查询；取数一律经 API 数据源——其他已建模 API 源用 run_operator（aggregate/filter/timeseries/anomaly 自动直连 API），GA4 用 query_api_source。\n";
   return banner + lines.join("\n");
 }

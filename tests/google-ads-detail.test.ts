@@ -24,8 +24,8 @@ const scope = (extra: Record<string, unknown> = {}) =>
   googleAdsDetailScopeSchema.parse({ table: "keyword", startDate: "2026-12-01", endDate: "2026-12-07", ...extra });
 
 describe("googleAdsDetailScopeSchema 入参校验", () => {
-  it("合法范围通过，table 覆盖 6 张 Google Ads 表", () => {
-    expect(GOOGLE_ADS_DETAIL_TABLE_KEYS).toEqual(["daily", "event", "keyword", "asset", "searchkey", "tcpa"]);
+  it("合法范围通过，table 覆盖 7 张 Google Ads 表", () => {
+    expect(GOOGLE_ADS_DETAIL_TABLE_KEYS).toEqual(["daily", "event", "keyword", "asset", "searchkey", "tcpa", "budget"]);
     expect(scope({ customerId: "1234567890", campaignIds: ["1", "2"], limit: 2000, offset: 10 }).limit).toBe(2000);
   });
 

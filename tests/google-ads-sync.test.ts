@@ -21,6 +21,14 @@ import {
   SEARCHKEY_COLUMNS,
   SEARCHKEY_SOURCES,
   SEARCHKEY_TABLE,
+  BUDGET_COLUMNS,
+  BUDGET_SYNC_FIELDS,
+  BUDGET_TABLE,
+  budgetOnDate,
+  budgetRowToValues,
+  buildBudgetChangeQuery,
+  buildBudgetQuery,
+  parseBudgetChanges,
   TCPA_COLUMNS,
   TCPA_SYNC_FIELDS,
   TCPA_TABLE,
@@ -520,6 +528,107 @@ describe("Campaign tCPA 同步（metrics.average_target_cpa_micros）", () => {
     expect(tcpaRowToValues({ ...row, metrics: { ...row.metrics, averageTargetCpaMicros: "0" } })).toBeNull();
     expect(tcpaRowToValues({ ...row, metrics: { impressions: "1" } })).toBeNull();
     expect(tcpaRowToValues({ ...row, campaign: { ...row.campaign, id: "" } })).toBeNull();
+  });
+});
+
+describe("Campaign 预算同步（campaign_budget + change_event 还原）", () => {
+  it("列规格与迁移 20261216100000 逐列一致；主键与日报表相同 3 维", () => {
+    const expected = [...BUDGET_COLUMNS.map((c) => [c.col, c.type] as [string, string]), ["synced_at", "TIMESTAMPTZ NOT NULL DEFAULT now()"] as [string, string]];
+    expect(migrationColumns(BUDGET_TABLE, "20261216100000_google_ads_campaign_budget_metrics")).toEqual(expected);
+    expect(buildCreateTableSql(BUDGET_TABLE, BUDGET_COLUMNS, 3)).toContain("PRIMARY KEY (stat_date, customer_id, campaign_id)");
+  });
+
+  it("单日 GAQL：FROM campaign 按天分段；派生列不进字段集，同源双列去重", () => {
+    expect(buildBudgetQuery("2026-12-14")).toMatch(/FROM campaign WHERE segments\.date = '2026-12-14'$/);
+    expect(() => buildBudgetQuery("2026-12-14' OR '1'='1")).toThrow();
+    expect(new Set(BUDGET_SYNC_FIELDS).size).toBe(BUDGET_SYNC_FIELDS.length);
+    expect(BUDGET_SYNC_FIELDS).toContain("campaign_budget.amount_micros");
+    expect(BUDGET_SYNC_FIELDS).not.toContain("");
+  });
+
+  it("变更记录 GAQL：限定 CAMPAIGN_BUDGET、两端日期、LIMIT 10000", () => {
+    const q = buildBudgetChangeQuery("2026-11-17", "2026-12-16");
+    expect(q).toContain("FROM change_event");
+    expect(q).toContain("change_event.change_date_time >= '2026-11-17' AND change_event.change_date_time <= '2026-12-16 23:59:59'");
+    expect(q).toContain("change_resource_type = 'CAMPAIGN_BUDGET'");
+    expect(q).toMatch(/LIMIT 10000$/);
+    expect(() => buildBudgetChangeQuery("x", "2026-12-16")).toThrow();
+  });
+
+  // 实测 XC-PMAX-Xmas（预算 16029112014）：12-04 新建 5000，12-05 改 7000，12-06 两次改为 5000→6000，12-15 改 4000
+  const B = "customers/9418580384/campaignBudgets/16029112014";
+  const ev = (at: string, oldM: string | undefined, newM: string) => ({
+    changeEvent: {
+      changeDateTime: at, changeResourceName: B,
+      ...(oldM ? { oldResource: { campaignBudget: { amountMicros: oldM } } } : {}),
+      newResource: { campaignBudget: { amountMicros: newM } },
+    },
+  });
+  const changes = parseBudgetChanges([
+    ev("2026-12-15 18:03:00.1", "6000000000", "4000000000"),
+    ev("2026-12-05 21:21:00.1", "5000000000", "7000000000"),
+    ev("2026-12-06 14:54:00.1", "7000000000", "5000000000"),
+    ev("2026-12-06 19:21:00.1", "5000000000", "6000000000"),
+    ev("2026-12-04 10:00:00.1", undefined, "5000000000"),
+    // 只改名称等其他字段（金额不变）的记录剔除
+    { changeEvent: { changeDateTime: "2026-12-07 10:00:00", changeResourceName: B, oldResource: { campaignBudget: { amountMicros: "6000000000" } }, newResource: { campaignBudget: { amountMicros: "6000000000" } } } },
+  ]);
+
+  it("parseBudgetChanges：按时间升序，剔除金额未变的记录，新建记录变更前为 null", () => {
+    expect(changes.map((c) => c.at.slice(0, 10))).toEqual(["2026-12-04", "2026-12-05", "2026-12-06", "2026-12-06", "2026-12-15"]);
+    expect(changes[0]?.oldMicros).toBeNull();
+  });
+
+  it("budgetOnDate：倒推当日结束时预算；窗口内精确、窗口外估计", () => {
+    const at = (d: string) => budgetOnDate(d, 4_000_000_000, changes, "2026-11-17");
+    expect(at("2026-12-05")).toEqual({ micros: 7_000_000_000, source: "change_history", changeCount: 1 });
+    expect(at("2026-12-06")).toEqual({ micros: 6_000_000_000, source: "change_history", changeCount: 2 });
+    expect(at("2026-12-10").micros).toBe(6_000_000_000);
+    expect(at("2026-12-15")).toEqual({ micros: 4_000_000_000, source: "change_history", changeCount: 1 });
+    expect(at("2026-12-04").micros).toBe(5_000_000_000);
+    // 新建之前的日期：无变更前金额，取新建值并标记估计
+    expect(at("2026-12-03")).toEqual({ micros: 5_000_000_000, source: "estimated", changeCount: 0 });
+    // 早于变更窗口的日期：取窗口内第一次变更前的金额，标记估计
+    expect(budgetOnDate("2026-11-01", 4_000_000_000, changes.slice(1), "2026-11-17")).toEqual({ micros: 5_000_000_000, source: "estimated", changeCount: 0 });
+    // 无变更：当前值
+    expect(budgetOnDate("2026-12-01", 1_000_000_000, [], "2026-11-17")).toEqual({ micros: 1_000_000_000, source: "change_history", changeCount: 0 });
+  });
+
+  const pick = (values: unknown[], col: string) => values[BUDGET_COLUMNS.findIndex((c) => c.col === col)];
+  const row = {
+    customer: { id: "9418580384", currencyCode: "USD" },
+    campaign: { id: "24456763176", name: "XC-PMAX-Xmas", status: "ENABLED", advertisingChannelType: "PERFORMANCE_MAX", biddingStrategyType: "MAXIMIZE_CONVERSIONS" },
+    campaignBudget: { id: "16029112014", name: "XC-PMAX-Xmas", status: "ENABLED", period: "DAILY", type: "STANDARD", deliveryMethod: "STANDARD", explicitlyShared: false, referenceCount: "1", amountMicros: "4000000000", hasRecommendedBudget: false },
+    metrics: { impressions: "100", clicks: "10", costMicros: "5400000000", conversions: 12, searchBudgetLostImpressionShare: 0.1 },
+    segments: { date: "2026-12-06" },
+  };
+
+  it("行转换：当日预算按变更记录还原，并计算利用率", () => {
+    const v = budgetRowToValues(row, new Map([[B, changes]]), "2026-11-17")!;
+    expect(v.slice(0, 3)).toEqual(["2026-12-06", "9418580384", "24456763176"]);
+    expect(pick(v, "budget_amount_micros")).toBe(6_000_000_000);
+    expect(pick(v, "budget_amount")).toBe(6000);
+    expect(pick(v, "budget_amount_source")).toBe("change_history");
+    expect(pick(v, "budget_change_count")).toBe(2);
+    expect(pick(v, "budget_explicitly_shared")).toBe("false");
+    expect(pick(v, "budget_reference_count")).toBe(1);
+    expect(pick(v, "cost")).toBeCloseTo(5400, 9);
+    expect(pick(v, "budget_utilization")).toBeCloseTo(0.9, 9);
+    expect(pick(v, "search_budget_lost_impression_share")).toBe(0.1);
+    expect(v).toHaveLength(BUDGET_COLUMNS.length);
+  });
+
+  it("变更记录拉取失败（窗口起点为远期哨兵）时全部记为估计值，预算取当前值", () => {
+    const v = budgetRowToValues(row, new Map(), "9999-12-31")!;
+    expect(pick(v, "budget_amount")).toBe(4000);
+    expect(pick(v, "budget_amount_source")).toBe("estimated");
+  });
+
+  it("非 DAILY 预算利用率记 0；主键或预算缺失的行剔除", () => {
+    const custom = budgetRowToValues({ ...row, campaignBudget: { ...row.campaignBudget, period: "CUSTOM_PERIOD" } }, new Map(), "2026-11-17")!;
+    expect(pick(custom, "budget_utilization")).toBe(0);
+    expect(budgetRowToValues({ ...row, campaign: { ...row.campaign, id: "" } }, new Map(), "2026-11-17")).toBeNull();
+    expect(budgetRowToValues({ ...row, campaignBudget: undefined }, new Map(), "2026-11-17")).toBeNull();
   });
 });
 

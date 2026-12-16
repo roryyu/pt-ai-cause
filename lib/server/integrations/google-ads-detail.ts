@@ -1,7 +1,7 @@
 import { prisma } from "@/lib/db";
 import {
-  ASSET_COLUMNS, KEYWORD_COLUMNS, SEARCHKEY_COLUMNS, TCPA_COLUMNS, TABLE, EVENT_TABLE,
-  KEYWORD_TABLE, ASSET_TABLE, SEARCHKEY_TABLE, TCPA_TABLE,
+  ASSET_COLUMNS, BUDGET_COLUMNS, KEYWORD_COLUMNS, SEARCHKEY_COLUMNS, TCPA_COLUMNS, TABLE, EVENT_TABLE,
+  KEYWORD_TABLE, ASSET_TABLE, SEARCHKEY_TABLE, TCPA_TABLE, BUDGET_TABLE,
 } from "./google-ads-sync";
 import { GOOGLE_ADS_SEMANTIC_MODELS, type GoogleAdsSemanticModel } from "./google-ads-semantic";
 import {
@@ -11,7 +11,7 @@ import {
 /**
  * Google Ads 本地明细直查（MCP ask 的 googleAdsDetail 路径，不经 LLM）。
  *
- * 按表 + 日期窗口（+ 可选账户 / Campaign）逐行返回 6 张 Google Ads 同步落地表的原始明细，
+ * 按表 + 日期窗口（+ 可选账户 / Campaign）逐行返回 7 张 Google Ads 同步落地表的原始明细，
  * 按主键排序、limit/offset 分页，保证调用方可完整取回区间内全部明细数据。
  * 列集合取自物理表（information_schema，进程内缓存）：除 synced_at 外的全部列，原值不聚合；
  * 数值列统一 ::float8 出口（避免 pg numeric/int8 序列化问题），日期列 to_char 为 YYYY-MM-DD。
@@ -37,6 +37,7 @@ export const GOOGLE_ADS_DETAIL_TABLES: Record<GoogleAdsDetailTableKey, DetailTab
   asset: { tableRef: ASSET_TABLE, pk: pkOf(ASSET_COLUMNS), notes: ["source 区分 AD_ASSET/ASSET_GROUP/VIDEO；同一素材可在多个广告/位置出现多行，汇总时注意重复"] },
   searchkey: { tableRef: SEARCHKEY_TABLE, pk: pkOf(SEARCHKEY_COLUMNS), notes: ["source=KEYWORD 可按 ad_group_id+criterion_id 关联 keyword；PMAX 只到 Campaign 级"] },
   tcpa: { tableRef: TCPA_TABLE, pk: pkOf(TCPA_COLUMNS), notes: ["只含当日设有目标 CPA 的行；期间实际 CPA=SUM(cost)/SUM(conversions)，期间目标按花费加权 SUM(average_target_cpa*cost)/SUM(cost)"] },
+  budget: { tableRef: BUDGET_TABLE, pk: pkOf(BUDGET_COLUMNS), notes: ["只含当日有投放的 Campaign；budget_amount 为当日结束时的预算，budget_amount_source=estimated 表示 30 天前的估计值；共享预算（budget_explicitly_shared=true）多个 Campaign 共用一笔，不能直接相加；期间利用率=SUM(cost)/SUM(budget_amount)"] },
 };
 
 /** 列名白名单（拼入 SQL 前校验，来源虽为系统目录仍做防御） */

@@ -8,7 +8,7 @@
  * 运行：npx tsx scripts/sync-google-ads-data.ts [--days N | --from YYYY-MM-DD --to YYYY-MM-DD]
  *   --days N       回补近 N 天（默认 1：仅昨日，按各账户时区；转化回传延迟可放大）
  *   --from / --to  回补绝对日期区间（含端点，YYYY-MM-DD，账户时区）；同时提供时优先于 --days
- *   --tables       只同步部分表（逗号分隔，缺省全部）：daily,event,keyword,asset,searchkey,tcpa
+ *   --tables       只同步部分表（逗号分隔，缺省全部）：daily,event,keyword,asset,searchkey,tcpa,budget
  *                  例：单独回补搜索词 --from 2026-10-01 --to 2026-12-07 --tables searchkey（省 API 配额）
  *   --accounts     只同步指定客户账号（逗号分隔 10 位 ID，缺省全部）：新增账号回补历史时用，不重拉其他账号
  *                  例：--from 2026-10-01 --to 2026-12-14 --accounts 2496010497
@@ -16,6 +16,7 @@
  *          全部启用客户账号同步；经理下新增客户账号无需改配置
  * 前置：.env GOOGLE_APPLICATION_CREDENTIALS（ADC）+ 已注册 Google Ads 数据源默认账户
  *      （npx tsx scripts/init-google-ads-source.ts --customer-id ... [--login-customer-id ...]）
+ * 预算表：Google 只返回当前预算，历史预算由近 30 天变更记录还原；更早日期为估计值（budget_amount_source=estimated）。
  * 幂等：重复执行为 upsert（PK stat_date×customer_id×campaign_id），可安全重跑。
  */
 import type { SyncTableKey } from "../lib/server/integrations/google-ads-sync"; // 仅类型，编译期擦除，不影响 .env 先加载

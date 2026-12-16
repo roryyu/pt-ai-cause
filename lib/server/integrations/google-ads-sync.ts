@@ -35,7 +35,10 @@
  *    campaign_search_term_view：PMax 搜索词 → data.google_ads_daily_searchkey_metrics，
  *    迁移 20261208100000_google_ads_searchkey_metrics）；最后拉 Campaign 目标 CPA
  *    （FROM campaign 的 metrics.average_target_cpa_micros → data.google_ads_daily_campaign_tcpa_metrics，
- *    迁移 20261208110000_google_ads_campaign_tcpa_metrics）。options.tables 可只同步部分表（回补省配额）
+ *    迁移 20261208110000_google_ads_campaign_tcpa_metrics）；最后拉 Campaign 预算
+ *    （FROM campaign 的 campaign_budget.* 为当前值，结合 change_event 近 30 天预算变更倒推各日预算
+ *    → data.google_ads_daily_campaign_budget_metrics，迁移 20261216100000_google_ads_campaign_budget_metrics）。
+ *    options.tables 可只同步部分表（回补省配额）
  * 5. 挂载 Google Ads 语义层（6 个语义模型 + 口径指标定义，见 google-ads-semantic.ts，幂等）
  *
  * 依赖：.env GOOGLE_APPLICATION_CREDENTIALS（服务端 ADC，与连接器共用）+ DATABASE_URL；
@@ -378,8 +381,65 @@ export const TCPA_COLUMNS: ReadonlyArray<SyncColumnSpec & { field: string }> = [
 ];
 const TCPA_DIM_COUNT = 3;
 
+// ─── Campaign 预算日表列规格（与 prisma/migrations/20261216100000_google_ads_campaign_budget_metrics 同构） ──
+
+export const BUDGET_TABLE = "data.google_ads_daily_campaign_budget_metrics";
+/** 预算变更记录（change_event）只保留 30 天：查询起点取账户时区今天往前 29 天（留 1 天余量） */
+export const BUDGET_HISTORY_DAYS = 29;
+
+/**
+ * Campaign 预算日表（FROM campaign 按天分段 + campaign_budget 属性，v26 活体探针验证，2026-12-16）。
+ * 关键口径：campaign_budget.* 是**查询当时的当前值**，按 segments.date 查过去日期也返回今天的预算
+ * （实测 XC-PMAX-Xmas 12-03 实际 $5,000，API 对任意日期都返回当前的 $4,000）。
+ * 因此当日预算由「当前值 + change_event 预算变更记录倒推」得到：
+ * - 变更记录只保留 30 天，近 30 天内的日期可精确还原（budget_amount_source = change_history）；
+ * - 更早的日期只能取变更窗口起点的值（之前若改过预算无法得知），记为 estimated。
+ * 每日同步昨日数据时，预算即为精确值；回补历史时注意 source 列。
+ * 一天内多次调整时取当日结束时的预算，budget_change_count 记当日调整次数。
+ * 预算名称 / 周期 / 投放方式 / 共享 / 推荐预算等其余属性为同步当时快照。
+ * 只落当日有投放数据的 Campaign（与日报表一致，Google 省略无指标日）。
+ * budget_utilization = 当日花费 / 当日预算（仅 DAILY 周期且预算 > 0；共享预算按整笔预算算，仅供参考）。
+ * field 为空串的列为派生列（不进 GAQL），在 budgetRowToValues 中计算。
+ */
+export const BUDGET_COLUMNS: ReadonlyArray<SyncColumnSpec & { field: string }> = [
+  { col: "stat_date", field: "segments.date", kind: "dim", type: SQL_DATE_PK },
+  { col: "customer_id", field: "customer.id", kind: "dim", type: SQL_TEXT_PK },
+  { col: "campaign_id", field: "campaign.id", kind: "dim", type: SQL_TEXT_PK },
+  { col: "currency_code", field: "customer.currency_code", kind: "text", type: SQL_TEXT },
+  { col: "campaign_name", field: "campaign.name", kind: "text", type: SQL_TEXT },
+  { col: "campaign_status", field: "campaign.status", kind: "text", type: SQL_TEXT },
+  { col: "advertising_channel_type", field: "campaign.advertising_channel_type", kind: "text", type: SQL_TEXT },
+  { col: "bidding_strategy_type", field: "campaign.bidding_strategy_type", kind: "text", type: SQL_TEXT },
+  { col: "budget_id", field: "campaign_budget.id", kind: "text", type: SQL_TEXT },
+  { col: "budget_name", field: "campaign_budget.name", kind: "text", type: SQL_TEXT },
+  { col: "budget_status", field: "campaign_budget.status", kind: "text", type: SQL_TEXT },
+  { col: "budget_period", field: "campaign_budget.period", kind: "text", type: SQL_TEXT },
+  { col: "budget_type", field: "campaign_budget.type", kind: "text", type: SQL_TEXT },
+  { col: "budget_delivery_method", field: "campaign_budget.delivery_method", kind: "text", type: SQL_TEXT },
+  { col: "budget_explicitly_shared", field: "campaign_budget.explicitly_shared", kind: "text", type: SQL_TEXT },
+  { col: "budget_reference_count", field: "campaign_budget.reference_count", kind: "int", type: SQL_INT },
+  { col: "budget_amount_micros", field: "campaign_budget.amount_micros", kind: "int", type: SQL_BIGINT },
+  { col: "budget_amount", field: "campaign_budget.amount_micros", kind: "micros", type: SQL_MONEY },
+  { col: "budget_amount_source", field: "", kind: "text", type: SQL_TEXT },
+  { col: "budget_change_count", field: "", kind: "int", type: SQL_INT },
+  { col: "total_budget_amount_micros", field: "campaign_budget.total_amount_micros", kind: "int", type: SQL_BIGINT },
+  { col: "total_budget_amount", field: "campaign_budget.total_amount_micros", kind: "micros", type: SQL_MONEY },
+  { col: "recommended_budget_amount_micros", field: "campaign_budget.recommended_budget_amount_micros", kind: "int", type: SQL_BIGINT },
+  { col: "recommended_budget_amount", field: "campaign_budget.recommended_budget_amount_micros", kind: "micros", type: SQL_MONEY },
+  { col: "impressions", field: "metrics.impressions", kind: "int", type: SQL_BIGINT },
+  { col: "clicks", field: "metrics.clicks", kind: "int", type: SQL_BIGINT },
+  { col: "cost_micros", field: "metrics.cost_micros", kind: "int", type: SQL_BIGINT },
+  { col: "cost", field: "metrics.cost_micros", kind: "micros", type: SQL_MONEY },
+  { col: "conversions", field: "metrics.conversions", kind: "num", type: SQL_CONV },
+  { col: "budget_utilization", field: "", kind: "num", type: SQL_RATE },
+  { col: "search_budget_lost_impression_share", field: "metrics.search_budget_lost_impression_share", kind: "num", type: SQL_RATE },
+  { col: "search_budget_lost_top_impression_share", field: "metrics.search_budget_lost_top_impression_share", kind: "num", type: SQL_RATE },
+  { col: "content_budget_lost_impression_share", field: "metrics.content_budget_lost_impression_share", kind: "num", type: SQL_RATE },
+];
+const BUDGET_DIM_COUNT = 3;
+
 /** 可选同步的表（默认全部；回补单表时用 tables 限定，节省 API 配额） */
-export const SYNC_TABLE_KEYS = ["daily", "event", "keyword", "asset", "searchkey", "tcpa"] as const;
+export const SYNC_TABLE_KEYS = ["daily", "event", "keyword", "asset", "searchkey", "tcpa", "budget"] as const;
 export type SyncTableKey = (typeof SYNC_TABLE_KEYS)[number];
 
 /** 语义模型指标定义（唯一来源：语义层挂载与 daily-metrics-google 直查接口共用，改口径只改这里） */
@@ -437,7 +497,7 @@ export interface GoogleAdsSyncOptions {
   from?: string;
   /** 绝对区间止（YYYY-MM-DD，含端点）；须与 from 同时提供 */
   to?: string;
-  /** 只同步这些表（缺省全部六张）；回补单表时限定，避免重拉其余表浪费 API 配额 */
+  /** 只同步这些表（缺省全部七张）；回补单表时限定，避免重拉其余表浪费 API 配额 */
   tables?: readonly SyncTableKey[];
   /** 只同步这些客户账号（10 位 ID，须在自动发现的账户内）；缺省全部。新增账号回补历史时限定，避免重拉其他账号 */
   accounts?: readonly string[];
@@ -462,6 +522,8 @@ export interface GoogleAdsSyncAccountResult {
   searchkeyUpserted: number;
   /** 本账户本次 tCPA 日表 upsert 行数 */
   tcpaUpserted: number;
+  /** 本账户本次预算日表 upsert 行数 */
+  budgetUpserted: number;
   /** 本账户重试后仍失败的日期 */
   failedDays: string[];
 }
@@ -484,6 +546,8 @@ export interface GoogleAdsSyncResult {
   searchkeyUpserted: number;
   /** 本次 tCPA 日表 upsert 行数（各分块累加） */
   tcpaUpserted: number;
+  /** 本次预算日表 upsert 行数（各分块累加） */
+  budgetUpserted: number;
   /** 分块（账户×天）总数 */
   chunks: number;
   /** 重试后仍失败、已跳过的分块（customerId:date，可单独重跑） */
@@ -696,6 +760,78 @@ export function tcpaRowToValues(row: Record<string, unknown>): unknown[] | null 
   const values = TCPA_COLUMNS.map(({ field, kind }) => convertValue(fieldValue(row, field), kind));
   if (!values.slice(0, TCPA_DIM_COUNT).every((v) => v !== "")) return null;
   return Number(values[TCPA_COLUMNS.findIndex((c) => c.col === "average_target_cpa_micros")]) > 0 ? values : null;
+}
+
+/** 预算日表 GAQL 字段集（派生列与同源双列去重） */
+export const BUDGET_SYNC_FIELDS = [...new Set(BUDGET_COLUMNS.map((c) => c.field).filter(Boolean))];
+
+/** 组装预算日表单日 GAQL：FROM campaign 按天分段（预算属性为当前值，由变更记录倒推当日值） */
+export function buildBudgetQuery(date: string): string {
+  if (!ABS_DATE_RE.test(date)) throw new Error(`非法日期（需 YYYY-MM-DD）：${date}`);
+  return `SELECT ${BUDGET_SYNC_FIELDS.join(", ")} FROM campaign WHERE segments.date = '${date}'`;
+}
+
+/** 组装预算变更记录 GAQL（change_event：起点不得早于 30 天前，必须带 LIMIT，单次上限 10000） */
+export function buildBudgetChangeQuery(from: string, to: string): string {
+  if (!ABS_DATE_RE.test(from) || !ABS_DATE_RE.test(to)) throw new Error(`非法日期（需 YYYY-MM-DD）：${from} / ${to}`);
+  return "SELECT change_event.change_date_time, change_event.change_resource_name, change_event.resource_change_operation, " +
+    "change_event.old_resource, change_event.new_resource FROM change_event " +
+    `WHERE change_event.change_date_time >= '${from}' AND change_event.change_date_time <= '${to} 23:59:59' ` +
+    "AND change_event.change_resource_type = 'CAMPAIGN_BUDGET' ORDER BY change_event.change_date_time ASC LIMIT 10000";
+}
+
+/** 一次预算金额变更：预算资源名 + 变更时刻（账户时区）+ 变更前后金额（micros；新建时变更前为 null） */
+export interface BudgetChange { budget: string; at: string; oldMicros: number | null; newMicros: number | null }
+
+/** change_event 行 → 预算金额变更列表（只保留金额确有变化的记录，按时间升序） */
+export function parseBudgetChanges(rows: Array<Record<string, unknown>>): BudgetChange[] {
+  const micros = (v: unknown) => (v === undefined || v === null || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : null);
+  const out: BudgetChange[] = [];
+  for (const row of rows) {
+    const budget = String(fieldValue(row, "change_event.change_resource_name") ?? "");
+    const at = String(fieldValue(row, "change_event.change_date_time") ?? "");
+    if (!budget || !ABS_DATE_RE.test(at.slice(0, 10))) continue;
+    const oldMicros = micros(fieldValue(row, "change_event.old_resource.campaign_budget.amount_micros"));
+    const newMicros = micros(fieldValue(row, "change_event.new_resource.campaign_budget.amount_micros"));
+    if (newMicros === null || oldMicros === newMicros) continue;
+    out.push({ budget, at, oldMicros, newMicros });
+  }
+  return out.sort((a, b) => a.at.localeCompare(b.at));
+}
+
+/**
+ * 倒推某预算在 date 当日结束时的金额（micros）。
+ * 当前值往回撤销 date 之后的全部变更：取 date 之后第一次变更的「变更前金额」，没有则为当前值。
+ * date 不早于变更窗口起点（historyStart）时为精确值（change_history），否则为估计值（estimated）。
+ */
+export function budgetOnDate(date: string, currentMicros: number, changes: readonly BudgetChange[], historyStart: string): {
+  micros: number; source: "change_history" | "estimated"; changeCount: number;
+} {
+  const sorted = [...changes].sort((a, b) => a.at.localeCompare(b.at));
+  const later = sorted.find((c) => c.at.slice(0, 10) > date);
+  const micros = later ? later.oldMicros ?? later.newMicros ?? currentMicros : currentMicros;
+  // 窗口内新建的预算没有变更前金额，无法精确还原新建前的值
+  const exact = date >= historyStart && !(later && later.oldMicros === null);
+  return { micros, source: exact ? "change_history" : "estimated", changeCount: sorted.filter((c) => c.at.slice(0, 10) === date).length };
+}
+
+/** 预算日表行 → 落库值（顺序 = BUDGET_COLUMNS）；主键维缺失或无预算返回 null 剔除。当日预算由变更记录倒推 */
+export function budgetRowToValues(row: Record<string, unknown>, changesByBudget: ReadonlyMap<string, readonly BudgetChange[]>, historyStart: string): unknown[] | null {
+  const values = BUDGET_COLUMNS.map(({ field, kind }) => convertValue(field ? fieldValue(row, field) : undefined, kind));
+  if (!values.slice(0, BUDGET_DIM_COUNT).every((v) => v !== "")) return null;
+  const at = (col: string) => BUDGET_COLUMNS.findIndex((c) => c.col === col);
+  if (!values[at("budget_id")]) return null;
+  const date = String(values[0]);
+  // 与 change_event.change_resource_name 同格式：customers/{客户ID}/campaignBudgets/{预算ID}
+  const resource = `customers/${String(values[1])}/campaignBudgets/${String(values[at("budget_id")])}`;
+  const day = budgetOnDate(date, Number(values[at("budget_amount_micros")]), changesByBudget.get(resource) ?? [], historyStart);
+  values[at("budget_amount_micros")] = day.micros;
+  values[at("budget_amount")] = day.micros / 1_000_000;
+  values[at("budget_amount_source")] = day.source;
+  values[at("budget_change_count")] = day.changeCount;
+  const costMicros = Number(values[at("cost_micros")]);
+  values[at("budget_utilization")] = values[at("budget_period")] === "DAILY" && day.micros > 0 ? costMicros / day.micros : 0;
+  return values;
 }
 
 /**
@@ -931,6 +1067,13 @@ async function ensureSearchkeyTable(): Promise<void> {
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadsk_term ON ${SEARCHKEY_TABLE}(search_term)`);
 }
 
+/** 幂等建预算日表（DDL 由列规格生成，与迁移 20261216100000_google_ads_campaign_budget_metrics 同构） */
+async function ensureBudgetTable(): Promise<void> {
+  await prisma.$executeRawUnsafe(buildCreateTableSql(BUDGET_TABLE, BUDGET_COLUMNS, BUDGET_DIM_COUNT));
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadbudget_campaign ON ${BUDGET_TABLE}(campaign_id)`);
+  await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS idx_gadbudget_customer ON ${BUDGET_TABLE}(customer_id)`);
+}
+
 /** 幂等建 tCPA 日表（DDL 由列规格生成，与迁移 20261208110000_google_ads_campaign_tcpa_metrics 同构） */
 async function ensureTcpaTable(): Promise<void> {
   await prisma.$executeRawUnsafe(buildCreateTableSql(TCPA_TABLE, TCPA_COLUMNS, TCPA_DIM_COUNT));
@@ -1045,15 +1188,18 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   await ensureSearchkeyTable();
   log(`→ 确保 ${TCPA_TABLE} 表存在（日×账户×Campaign 3 维主键）...`);
   await ensureTcpaTable();
+  log(`→ 确保 ${BUDGET_TABLE} 表存在（日×账户×Campaign 3 维主键）...`);
+  await ensureBudgetTable();
   if (tables.size < SYNC_TABLE_KEYS.length) log(`→ 本次仅同步：${[...tables].join(", ")}`);
 
-  // ─── 4. 账户×天分块拉取 + upsert（日报 → 事件 → 关键词 → 素材 → 搜索词 → tCPA；单账户单日失败不阻断整批） ───
+  // ─── 4. 账户×天分块拉取 + upsert（日报 → 事件 → 关键词 → 素材 → 搜索词 → tCPA → 预算；单账户单日失败不阻断整批） ───
   let upserted = 0;
   let eventUpserted = 0;
   let keywordUpserted = 0;
   let assetUpserted = 0;
   let searchkeyUpserted = 0;
   let tcpaUpserted = 0;
+  let budgetUpserted = 0;
   let chunks = 0;
   const failedDays: string[] = [];
   const accountResults: GoogleAdsSyncAccountResult[] = [];
@@ -1066,8 +1212,29 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     let accountAssetUpserted = 0;
     let accountSearchkeyUpserted = 0;
     let accountTcpaUpserted = 0;
+    let accountBudgetUpserted = 0;
     const accountFailed: string[] = [];
     log(`→ 账户 ${account.id}「${account.name}」回补 ${dates.length} 天（${dates[0]} … ${dates[dates.length - 1]}）...`);
+    // 预算变更记录（每账户每次同步拉一次）：用于把当前预算倒推成各日预算；拉取失败则全部记为估计值
+    const budgetChanges = new Map<string, BudgetChange[]>();
+    let budgetHistoryStart = "9999-12-31";
+    if (want("budget")) {
+      const today = dateInTimeZone(new Date(), account.timeZone);
+      const from = minusDays(today, BUDGET_HISTORY_DAYS);
+      try {
+        const changeRows = await searchAll(auth, account.id, account.loginCustomerId, buildBudgetChangeQuery(from, today));
+        if (changeRows.length >= 10_000) warnings.push(`账户 ${account.id} 预算变更记录达到 10000 条上限，较早的变更可能缺失`);
+        for (const change of parseBudgetChanges(changeRows)) {
+          budgetChanges.set(change.budget, [...(budgetChanges.get(change.budget) ?? []), change]);
+        }
+        budgetHistoryStart = from;
+        log(`   预算变更记录：${from} 起 ${[...budgetChanges.values()].reduce((s, l) => s + l.length, 0)} 次（${budgetChanges.size} 个预算）`);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        warnings.push(`账户 ${account.id} 预算变更记录拉取失败，本次预算均按当前值记为估计值：${msg}`);
+        log(`   ⚠️ 预算变更记录拉取失败：${msg}`);
+      }
+    }
     for (const date of dates) {
       try {
         // 本日各表落库摘要与拉到的有效行数（全部为 0 视为无数据日）
@@ -1145,6 +1312,16 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
           dayRows += tcpaValues.length;
           summary.push(`tCPA ${tcpaValues.length} 行 upsert ${tn}`);
         }
+        if (want("budget")) {
+          // 预算日表 data.google_ads_daily_campaign_budget_metrics（当日有投放的 Campaign，预算由变更记录倒推）
+          const budgetRows = await searchAll(auth, account.id, account.loginCustomerId, buildBudgetQuery(date));
+          const budgetValues = budgetRows.map((r) => budgetRowToValues(r, budgetChanges, budgetHistoryStart)).filter((v): v is unknown[] => v !== null);
+          const bn = budgetValues.length ? await upsertBatch(BUDGET_TABLE, BUDGET_COLUMNS.map((c) => c.col), BUDGET_DIM_COUNT, budgetValues) : 0;
+          budgetUpserted += bn;
+          accountBudgetUpserted += bn;
+          dayRows += budgetValues.length;
+          summary.push(`预算 ${budgetValues.length} 行 upsert ${bn}`);
+        }
         if (dayRows === 0) {
           log(`   ${account.id}/${date}：无数据行（Google 省略无指标日），跳过`);
           continue;
@@ -1158,10 +1335,10 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
         log(`   ⚠️ ${account.id}/${date} 失败：${msg}`);
       }
     }
-    accountResults.push({ customerId: account.id, customerName: account.name, currencyCode: account.currencyCode, timeZone: account.timeZone, upserted: accountUpserted, eventUpserted: accountEventUpserted, keywordUpserted: accountKeywordUpserted, assetUpserted: accountAssetUpserted, searchkeyUpserted: accountSearchkeyUpserted, tcpaUpserted: accountTcpaUpserted, failedDays: accountFailed });
+    accountResults.push({ customerId: account.id, customerName: account.name, currencyCode: account.currencyCode, timeZone: account.timeZone, upserted: accountUpserted, eventUpserted: accountEventUpserted, keywordUpserted: accountKeywordUpserted, assetUpserted: accountAssetUpserted, searchkeyUpserted: accountSearchkeyUpserted, tcpaUpserted: accountTcpaUpserted, budgetUpserted: accountBudgetUpserted, failedDays: accountFailed });
   }
 
-  // ─── 5. 语义层挂载（日报表 + 5 张明细表的语义模型与口径指标，幂等） ──────────
+  // ─── 5. 语义层挂载（日报表 + 6 张明细表的语义模型与口径指标，幂等） ──────────
   // 动态导入：google-ads-semantic 依赖本模块的列规格常量，静态导入会形成循环依赖
   const { mountGoogleAdsSemanticLayer } = await import("./google-ads-semantic");
   await mountGoogleAdsSemanticLayer({ dataSourceId: sources[0]?.id ?? null, onLog: log });
@@ -1186,15 +1363,15 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   log(
     `✅ 同步完成：库内 ${totalsOut?.days ?? 0} 天 / ${totalsOut?.rows ?? 0} 行 / ${totalsOut?.campaigns ?? 0} 个 Campaign` +
     ` / 总点击 ${totalsOut?.clicks.toLocaleString() ?? 0} / 总花费 ${(totalsOut?.cost ?? 0).toFixed(2)}（账户币种）` +
-    ` / 总转化 ${totalsOut?.conversions.toFixed(1) ?? 0}（本次 ${accounts.length} 账户 ${chunks} 分块 upsert 日报 ${upserted} 行 / 事件 ${eventUpserted} 行 / 关键词 ${keywordUpserted} 行 / 素材 ${assetUpserted} 行 / 搜索词 ${searchkeyUpserted} 行 / tCPA ${tcpaUpserted} 行，失败 ${failedDays.length} 块）`,
+    ` / 总转化 ${totalsOut?.conversions.toFixed(1) ?? 0}（本次 ${accounts.length} 账户 ${chunks} 分块 upsert 日报 ${upserted} 行 / 事件 ${eventUpserted} 行 / 关键词 ${keywordUpserted} 行 / 素材 ${assetUpserted} 行 / 搜索词 ${searchkeyUpserted} 行 / tCPA ${tcpaUpserted} 行 / 预算 ${budgetUpserted} 行，失败 ${failedDays.length} 块）`,
   );
   for (const warning of warnings) log(`⚠️ ${warning}`);
 
-  const skipped = upserted === 0 && eventUpserted === 0 && keywordUpserted === 0 && assetUpserted === 0 && searchkeyUpserted === 0 && tcpaUpserted === 0 && failedDays.length === 0 ? "区间无数据（Google 省略无指标日）" : undefined;
+  const skipped = upserted === 0 && eventUpserted === 0 && keywordUpserted === 0 && assetUpserted === 0 && searchkeyUpserted === 0 && tcpaUpserted === 0 && budgetUpserted === 0 && failedDays.length === 0 ? "区间无数据（Google 省略无指标日）" : undefined;
   return {
     ok: failedDays.length < chunks,
     datePeriod, accounts: accountResults,
-    upserted, eventUpserted, keywordUpserted, assetUpserted, searchkeyUpserted, tcpaUpserted, chunks, failedDays,
+    upserted, eventUpserted, keywordUpserted, assetUpserted, searchkeyUpserted, tcpaUpserted, budgetUpserted, chunks, failedDays,
     ...(skipped ? { skipped } : {}),
     warnings, totals: totalsOut,
   };

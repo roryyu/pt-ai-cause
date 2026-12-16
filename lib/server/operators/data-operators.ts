@@ -297,7 +297,7 @@ const DATE_INPUT = z.string().regex(DATE_REGEX);
 // LLM 只用语义 key 指定指标/维度，算子据 entry.dataSourceId 自动选择物理执行路径，
 // 永不暴露 sourceId / 上游 slug / 物理字段名——从源头消除指标维度混乱。
 
-/** Google Ads 同步落地表（data schema 小写裸表名）：日报表 + 事件/关键词/素材/搜索词/tCPA 明细表 */
+/** Google Ads 同步落地表（data schema 小写裸表名）：日报表 + 事件/关键词/素材/搜索词/tCPA/预算 明细表 */
 export const GOOGLE_ADS_LOCAL_TABLES = [
   "google_ads_daily_metrics",
   "google_ads_daily_event_metrics",
@@ -305,6 +305,7 @@ export const GOOGLE_ADS_LOCAL_TABLES = [
   "google_ads_daily_asset_metrics",
   "google_ads_daily_searchkey_metrics",
   "google_ads_daily_campaign_tcpa_metrics",
+  "google_ads_daily_campaign_budget_metrics",
 ] as const;
 
 /**

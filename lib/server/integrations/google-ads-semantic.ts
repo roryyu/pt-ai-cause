@@ -1,7 +1,7 @@
 /**
  * Google Ads 语义层初始化（/semantic 数据初始化 · 幂等可重跑）
  *
- * 把 Google Ads 同步落地的 6 张本地表挂载为语义模型（cause.semantic_models），并补录口径指标
+ * 把 Google Ads 同步落地的 7 张本地表挂载为语义模型（cause.semantic_models），并补录口径指标
  * 定义（cause.metrics）。数据集、字段、指标计算口径与表间关联关系的唯一来源都在本文件。
  *
  * | 模型 ID                                   | 表                                          | 粒度（主键）                                   |
@@ -12,6 +12,7 @@
  * | semantic_model_google_ads_asset           | data.google_ads_daily_asset_metrics         | 日 × 账户 × Campaign × 来源 × 广告组/资产组/广告 × 素材 × 位置 |
  * | semantic_model_google_ads_searchkey       | data.google_ads_daily_searchkey_metrics     | 日 × 账户 × Campaign × 来源 × 广告组 × 关键词 × 搜索词 × 匹配方式 × 匹配来源 |
  * | semantic_model_google_ads_tcpa            | data.google_ads_daily_campaign_tcpa_metrics | 日 × 账户 × Campaign（仅当日设有目标 CPA 的行） |
+ * | semantic_model_google_ads_budget          | data.google_ads_daily_campaign_budget_metrics | 日 × 账户 × Campaign（当日有投放的 Campaign） |
  *
  * 调用方：
  * - runGoogleAdsSync 第 5/6 步（每次同步后自动挂载）
@@ -22,7 +23,7 @@
 import { prisma } from "@/lib/db";
 import type { DimensionField, MetricField, ModelRelation } from "@/lib/server/semantic/semantic-query";
 import {
-  ASSET_TABLE, EVENT_TABLE, GOOGLE_ADS_METRICS, KEYWORD_TABLE, SEARCHKEY_TABLE, TABLE, TCPA_TABLE,
+  ASSET_TABLE, BUDGET_TABLE, EVENT_TABLE, GOOGLE_ADS_METRICS, KEYWORD_TABLE, SEARCHKEY_TABLE, TABLE, TCPA_TABLE,
 } from "./google-ads-sync";
 
 /** 挂载到 cause.semantic_models 的模型定义（fields JSON 结构与 model-store 的 SemanticFieldsPayload 一致） */
@@ -270,9 +271,44 @@ const TCPA_MODEL: GoogleAdsSemanticModel = {
   relations: [{ ...toDaily("tCPA → 日报表（一对一）：同日同账户同 Campaign，补齐预算/份额等 Campaign 指标"), type: "one_to_one" }],
 };
 
+/** 预算日表：Campaign 当日预算（由变更记录还原）与花费对比 */
+const BUDGET_MODEL: GoogleAdsSemanticModel = {
+  id: "semantic_model_google_ads_budget",
+  name: "Google Ads Campaign 预算日指标",
+  tableRef: BUDGET_TABLE,
+  description:
+    "Google Ads Campaign 每日预算：日×账户×Campaign，只含当日有投放的 Campaign。budget_amount 为当日结束时的预算" +
+    "（Google 只返回当前预算，历史值由近 30 天预算变更记录倒推：budget_amount_source=change_history 为精确值，" +
+    "estimated 为 30 天前的估计值，可能不准）；budget_change_count 为当日调整次数。预算利用率用 SUM(cost)/SUM(budget_amount)" +
+    "（仅 budget_period=DAILY；共享预算 budget_explicitly_shared=true 时多个 Campaign 共用一笔预算，不能按 Campaign 相加）。" +
+    "按 stat_date+customer_id+campaign_id 关联日报表（一对一）",
+  timeColumn: "stat_date",
+  metrics: [
+    { id: "budget_amount", name: "日预算", column: "budget_amount", agg: "sum", unit: "账户币种", description: "当日结束时的预算；共享预算按 budget_id 去重后再相加" },
+    M_COST, M_CONVERSIONS, M_IMPRESSIONS, M_CLICKS,
+    avg("budget_utilization", "预算利用率", "倍", "当日花费 / 当日预算（可超过 1）；期间利用率用 SUM(cost)/SUM(budget_amount)"),
+    avg("recommended_budget_amount", "推荐预算", "账户币种", "Google 推荐日预算（同步时快照，0 表示无推荐）"),
+    avg("search_budget_lost_impression_share", "搜索预算错失份额", "%", "因预算不足错失的搜索展示份额（0~1）"),
+    avg("search_budget_lost_top_impression_share", "搜索顶部预算错失份额", "%", "因预算不足错失的搜索顶部展示份额（0~1）"),
+    avg("content_budget_lost_impression_share", "展示网络预算错失份额", "%", "因预算不足错失的展示网络展示份额（0~1）"),
+  ],
+  dimensions: [
+    DIM_CAMPAIGN_ID, DIM_CAMPAIGN_NAME,
+    { id: "budget_id", name: "预算 ID", column: "budget_id", description: "Campaign 关联的预算；共享预算多个 Campaign 同一 ID" },
+    { id: "budget_name", name: "预算名称", column: "budget_name", description: "同步时快照" },
+    { id: "budget_period", name: "预算周期", column: "budget_period", description: "DAILY 日预算 / CUSTOM_PERIOD 自定义周期（总预算见 total_budget_amount）" },
+    { id: "budget_delivery_method", name: "投放方式", column: "budget_delivery_method", description: "STANDARD 标准 / ACCELERATED 加速" },
+    { id: "budget_explicitly_shared", name: "是否共享预算", column: "budget_explicitly_shared", description: "true 为共享预算" },
+    { id: "budget_amount_source", name: "预算取值来源", column: "budget_amount_source", description: "change_history 精确值 / estimated 估计值（早于 30 天）" },
+    { id: "campaign_status", name: "Campaign 状态", column: "campaign_status", description: "同步时快照（非当日值）" },
+    DIM_CHANNEL_TYPE, DIM_CUSTOMER_ID, DIM_CURRENCY, DIM_STAT_DATE,
+  ],
+  relations: [{ ...toDaily("预算 → 日报表（一对一）：同日同账户同 Campaign，补齐转化与份额等指标"), type: "one_to_one" }],
+};
+
 /** 全部 Google Ads 语义模型（顺序 = 挂载顺序） */
 export const GOOGLE_ADS_SEMANTIC_MODELS: readonly GoogleAdsSemanticModel[] = [
-  DAILY_MODEL, EVENT_MODEL, KEYWORD_MODEL, ASSET_MODEL, SEARCHKEY_MODEL, TCPA_MODEL,
+  DAILY_MODEL, EVENT_MODEL, KEYWORD_MODEL, ASSET_MODEL, SEARCHKEY_MODEL, TCPA_MODEL, BUDGET_MODEL,
 ];
 
 /**
@@ -314,6 +350,9 @@ export const GOOGLE_ADS_METRIC_DEFINITIONS: ReadonlyArray<readonly [string, stri
   ["metric_gads_tcpa_target", "Google Ads 目标CPA（期间）", "按花费加权的期间目标 CPA", "SUM(average_target_cpa * cost) / SUM(cost)", "账户币种"],
   ["metric_gads_tcpa_actual", "Google Ads 实际CPA（tCPA Campaign）", "期间实际 CPA，禁止平均每日 cost_per_conversion", "SUM(cost) / SUM(conversions)", "账户币种"],
   ["metric_gads_tcpa_achievement", "Google Ads tCPA 达成比", "实际 CPA / 目标 CPA（>1 表示超出目标）", "(SUM(cost)/SUM(conversions)) / (SUM(average_target_cpa*cost)/SUM(cost))", "倍"],
+  // 预算表
+  ["metric_gads_budget_amount", "Google Ads 日预算", "当日结束时的预算（历史值由近 30 天变更记录还原，见 budget_amount_source）", "SUM(budget_amount)", "账户币种"],
+  ["metric_gads_budget_utilization", "Google Ads 预算利用率", "期间花费 / 期间预算（仅 DAILY 预算；可超过 1）", "SUM(cost) / SUM(budget_amount) WHERE budget_period = 'DAILY'", "倍"],
 ];
 
 /** 已废弃的指标 id（同公式冗余 / S2S 事件列已迁至事件表） */
