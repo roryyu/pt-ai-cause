@@ -39,7 +39,7 @@
  *    （FROM campaign 的 campaign_budget.* 为当前值，结合 change_event 近 30 天预算变更倒推各日预算
  *    → data.google_ads_daily_campaign_budget_metrics，迁移 20261216100000_google_ads_campaign_budget_metrics）。
  *    options.tables 可只同步部分表（回补省配额）
- * 5. 挂载 Google Ads 语义层（6 个语义模型 + 口径指标定义，见 google-ads-semantic.ts，幂等）
+ * 5. 挂载 Google Ads 语义层（7 个语义模型 + 口径指标定义，见 google-ads-semantic.ts，幂等）
  *
  * 依赖：.env GOOGLE_APPLICATION_CREDENTIALS（服务端 ADC，与连接器共用）+ DATABASE_URL；
  *       账户 ID 来自 cause.data_sources 的 Google Ads 源 config，不另设环境变量。
@@ -955,6 +955,14 @@ async function searchAll(auth: InstanceType<typeof import("google-auth-library")
     pageToken = result.nextPageToken;
   }
   throw new Error(`单日结果超过 ${MAX_PAGES} 页安全上限，请缩小查询范围`);
+}
+
+/** 供其他模块复用的 GAQL 查询（ADC 认证 + 翻页 + 退避重试，错误已脱敏），如经理/客户账户列表接口 */
+export async function googleAdsSearch(customerId: string, loginCustomerId: string | undefined, query: string): Promise<SearchRow[]> {
+  const auth = await getAuth().catch((error: unknown) => {
+    throw new GoogleAdsSyncConfigError(`ADC 认证初始化失败（检查 GOOGLE_APPLICATION_CREDENTIALS）：${googleAdsError(error).body.error}`);
+  });
+  return searchAll(auth, customerId, loginCustomerId, query);
 }
 
 // ─── 落库（建表 + 批量 upsert） ────────────────────────────────────────────────

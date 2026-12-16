@@ -1,6 +1,6 @@
-# 接口文档：Google Ads 日指标直查 & Public Campaign 读写
+# 接口文档：Google Ads 日指标直查、账户列表 & Public Campaign 读写
 
-覆盖九个机对机（无鉴权）接口：
+覆盖十个机对机（无鉴权）接口：
 
 | # | 服务 | 方法与路径 | 用途 |
 | --- | --- | --- | --- |
@@ -13,8 +13,9 @@
 | 7 | pt-ai-cause | `POST /api/v1/daily-metrics-google-asset-detail` | Google Ads **素材**日指标明细直查（逐日逐账户逐计划逐来源逐素材逐素材位，不聚合） |
 | 8 | pt-ai-cause | `POST /api/v1/daily-metrics-google-searchkey-detail` | Google Ads **搜索词**日指标明细直查（逐日逐计划逐关键词逐搜索词，不聚合；可与接口 6 按关键词主键对齐） |
 | 9 | pt-ai-cause | `POST /api/v1/daily-metrics-google-tcpa-detail` | Google Ads **Campaign 目标 CPA（tCPA）**日明细直查（逐日逐计划的当日平均目标 CPA + 实际 CPA，不聚合；可与接口 2 按主键对齐） |
+| 10 | pt-ai-cause | `GET /api/v1/google-ads-accounts` | Google Ads **可用经理账户与客户账号**列表（Google Ads API 实时查询，结果缓存到当天结束） |
 
-> ⚠️ 九个接口均**不做会话鉴权**。decision 的两个 public 接口刻意不按工作区过滤，跨租户暴露/可写 `decision.campaigns`，仅用于受信任的外部集成；如需收敛，请在部署层（网关 / IP 白名单）限制访问。
+> ⚠️ 十个接口均**不做会话鉴权**。decision 的两个 public 接口刻意不按工作区过滤，跨租户暴露/可写 `decision.campaigns`，仅用于受信任的外部集成；如需收敛，请在部署层（网关 / IP 白名单）限制访问。
 
 ## 通用响应信封
 
@@ -1051,10 +1052,90 @@ curl -X POST 'http://localhost:3100/api/v1/daily-metrics-google-info' \
 
 ---
 
+## 10. GET /api/v1/google-ads-accounts（pt-ai-cause）
+
+源码：`pt-ai-cause/app/api/v1/google-ads-accounts/route.ts`，逻辑在 `lib/server/integrations/google-ads-accounts.ts`。
+
+返回当前可用的 Google Ads 经理账户和客户账号，每个客户账号一行。范围与每日同步一致：数据源配置的全部经理账户下，**启用、非经理**的客户账号。经理下新增客户账号后，这里会自动出现，不用改配置。
+
+数据来自 Google Ads API 实时查询（每个经理查一次 `customer_client`），**结果缓存到当天结束**（UTC+8 自然日，次日第一次请求重新查询）。不读本地同步表，也不触发同步、不写库。
+
+### 入参
+
+无必填参数。
+
+| 查询参数 | 说明 |
+| --- | --- |
+| `refresh` | 可选，`1` 或 `true` 时跳过缓存重新查询并刷新缓存。经理下刚新增客户账号、不想等到第二天时使用 |
+
+### 成功响应 `data`
+
+```json
+{
+  "ok": true,
+  "data": [
+    { "customerId": "2496010497", "customerName": "PT Gaming", "managerId": "8447782295", "managerName": "PT Gaming MCC" },
+    { "customerId": "5815843411", "customerName": "playtime-Entertainment-001", "managerId": "3352470562", "managerName": "playmate" },
+    { "customerId": "9418580384", "customerName": "playtime-brand-001", "managerId": "3352470562", "managerName": "playmate" }
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `customerId` | string | 客户账号 ID，10 位数字、无横线。与日指标接口和本地表的 `customer_id` 一致 |
+| `customerName` | string | 客户账号名称（Google Ads 的 `descriptive_name`） |
+| `managerId` | string \| null | 所属经理账户 ID，也是同步查询该客户时使用的经理（`login-customer-id`）。数据源只配置了单个客户账号、没有经理时为 `null` |
+| `managerName` | string \| null | 经理账户名称；没有经理时为 `null` |
+
+- 按 `customerId` 升序。
+- 只返回启用（`ENABLED`）的客户账号；已取消、暂停的账号和子经理账户不返回。
+- 同一客户账号挂在多个经理下时只返回一行，经理取配置顺序中的第一个（与同步实际使用的经理一致）。
+
+### 缓存规则
+
+| 情况 | 行为 |
+| --- | --- |
+| 当天第一次请求 | 查询 Google Ads API（约 1～2 秒），成功后缓存 |
+| 当天后续请求 | 直接返回缓存（毫秒级） |
+| 过了 UTC+8 零点 | 下一次请求重新查询 |
+| `?refresh=1` | 重新查询并覆盖缓存 |
+| 任一经理查询失败 | 返回错误，**不写缓存**，下次请求重试，不会缓存残缺列表 |
+| 并发请求 | 共用同一次上游查询 |
+
+缓存在应用进程内存中，应用重启或多实例部署时，每个实例当天各查询一次。
+
+### 调用示例
+
+```bash
+curl 'http://localhost:3100/api/v1/google-ads-accounts'
+curl 'http://localhost:3100/api/v1/google-ads-accounts?refresh=1'
+```
+
+### 错误
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 503 | `GOOGLE_ADS_NOT_CONFIGURED` | Google Ads 数据源没有配置账户，或 ADC 凭证初始化失败 |
+| 502 | `GOOGLE_ADS_QUERY_FAILED` | 某个经理账户查询失败（无权限、API 错误等），`retryable: true`，信息已脱敏 |
+| 500 | `INTERNAL_ERROR` | 数据库异常等 |
+
+### 实测记录（2026-12-16，本地 dev :3100，真实 Google Ads API）
+
+| 请求 | 结果 | 耗时 |
+| --- | --- | --- |
+| 当天第一次 | 3 个客户账号（上面的示例即实际返回） | 2.5 s（含 dev 首次编译） |
+| 第二次 | 命中缓存，结果相同 | 14 ms |
+| `?refresh=1` | 重新查询 | 1.7 s |
+
+单测：`tests/google-ads-accounts-api.test.ts`（多经理、过滤非启用与子经理、当天缓存、跨日失效、refresh、并发共用、失败不缓存、未配置、单账户模式，9 例）。
+
+---
+
 ## 典型对接流程（decision ← cause）
 
-1. `GET /api/v1/public/campaigns` 拉取全量 Campaign，取 `name` / `externalCampaignId`；
+1. `GET /api/v1/public/campaigns` 拉取全量 Campaign，取 `name` / `externalCampaignId`；需要知道有哪些 Google Ads 客户账号及所属经理时调接口 10（`GET /api/v1/google-ads-accounts`）；
 2. 组装 `campaigns: [{ name } 或 { externalId }]` 调 `POST /api/v1/daily-metrics-google` 查聚合日指标，或调 `POST /api/v1/daily-metrics-google-detail` 查逐账户逐计划每日明细（两者响应行键 `campaignNetwork` 均按名/外部键回匹配；明细接口 `to` 可省略，默认查到今天）；需要关键词/素材/搜索词粒度时调接口 6/7/8（`daily-metrics-google-keyword-detail` / `daily-metrics-google-asset-detail` / `daily-metrics-google-searchkey-detail`），需要每日目标 CPA（tCPA）时调接口 9（`daily-metrics-google-tcpa-detail`），入参与 `campaignNetwork` 规则同上；
 3. 需要调整目标/告警阈值时 `POST /api/v1/public/campaigns/:id` 写回 `goal` / `gap`。
 
-*原接口文档基于 2026-12-02 源码核对生成；第 5 节已于 2026-12-04 精简为指标名称及中文名称契约；第 1/2 节已于 2026-12-04 按真实同步数据实测并更新示例（事件值口径 `all_conversions`，事件键形 `action_name(action_aliasname)`，见第 2 节末实测记录）；第 6/7 节于 2026-12-04 新增（关键词/素材明细直查，列规格复用 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`）；第 9 节于 2026-12-08 新增（Campaign tCPA 明细直查，列规格复用 `TCPA_COLUMNS`）。日指标唯一来源为 `pt-ai-cause/lib/server/integrations/google-ads-sync.ts` 的 `GOOGLE_ADS_METRICS`（关键词/素材为同文件 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`），字段变更以源码为准。*
+*原接口文档基于 2026-12-02 源码核对生成；第 5 节已于 2026-12-04 精简为指标名称及中文名称契约；第 1/2 节已于 2026-12-04 按真实同步数据实测并更新示例（事件值口径 `all_conversions`，事件键形 `action_name(action_aliasname)`，见第 2 节末实测记录）；第 6/7 节于 2026-12-04 新增（关键词/素材明细直查，列规格复用 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`）；第 9 节于 2026-12-08 新增（Campaign tCPA 明细直查，列规格复用 `TCPA_COLUMNS`）；第 10 节于 2026-12-16 新增（可用经理账户与客户账号列表，Google Ads API 实时查询 + 当天缓存）。日指标唯一来源为 `pt-ai-cause/lib/server/integrations/google-ads-sync.ts` 的 `GOOGLE_ADS_METRICS`（关键词/素材为同文件 `KEYWORD_COLUMNS` / `ASSET_COLUMNS`），字段变更以源码为准。*
