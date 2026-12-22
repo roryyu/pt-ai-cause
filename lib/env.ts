@@ -75,6 +75,8 @@ export const serverEnvSchema = z.object({
   ADJUST_QUERY_CACHE_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   /** /ask 本地 SQL 通路开关：默认 false（断开）——不装配 sql_query/inspect_schema 工具，算子本地 SQL 路径拒绝执行，仅经 API 数据源取数；本地同步数据恢复后如需本地分析再置 true */
   ASK_LOCAL_SQL_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /** Agent API（/api/v1/agent/*，供 DSH 插件等外部 Agent 运行时只读取数）服务令牌：未配置时该组接口整体停用（503）；生成 openssl rand -hex 32 */
+  CAUSE_AGENT_API_KEY: z.string().min(32, "CAUSE_AGENT_API_KEY 至少 32 字符（openssl rand -hex 32 生成）").optional(),
 
   // ---------- Lark 每日数据报告（应用机器人；与 Decision 告警各自配置，凭据仅服务端读取） ----------
   /** 定时发送开关：默认关闭，scripts/send-daily-reports.ts 直接跳过（--dry-run / --to / 管理页「立即发送」不受影响）；收件人在管理页「报告订阅」维护 */

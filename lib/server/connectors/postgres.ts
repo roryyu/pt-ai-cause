@@ -1,4 +1,4 @@
-import { Pool, type PoolClient } from "pg";
+import { Pool, types as pgTypes, type CustomTypesConfig, type PoolClient } from "pg";
 import { env } from "@/lib/env";
 
 /**
@@ -238,7 +238,21 @@ export interface QueryResult {
   elapsedMs: number;
 }
 
-/** 执行只读查询（默认上限 500 行 / 30s 超时） */
+/**
+ * date 列按原文 YYYY-MM-DD 返回。pg 默认把 date 解析为「进程本地零点」的 JS Date，
+ * JSON 序列化转 UTC 后在 UTC+8 会错成前一天；date 无时区概念，直接取库内文本即可。
+ * 仅作用于只读查询（不改全局 pg.types）；timestamp / timestamptz 等其他类型维持默认解析。
+ */
+const DATE_AS_TEXT_OIDS = new Map<number, number>([
+  [1082, 25], // date → text
+  [1182, 1009], // date[] → text[]
+]);
+const READ_ONLY_QUERY_TYPES: CustomTypesConfig = {
+  getTypeParser: ((oid: number, format?: "text" | "binary") =>
+    pgTypes.getTypeParser(DATE_AS_TEXT_OIDS.get(oid) ?? oid, format as "text")) as CustomTypesConfig["getTypeParser"],
+};
+
+/** 执行只读查询（默认上限 500 行 / 30s 超时）；date 列返回 YYYY-MM-DD 字符串 */
 export async function executeReadOnlyQuery(
   url: string,
   sql: string,
@@ -262,7 +276,7 @@ export async function executeReadOnlyQuery(
     if (options?.schema) {
       await client.query(`SET LOCAL search_path = ${JSON.stringify(options.schema)}, public`);
     }
-    const result = await client.query(`${sql}`, []);
+    const result = await client.query({ text: sql, values: [], types: READ_ONLY_QUERY_TYPES });
     await client.query("COMMIT");
 
     const rows = result.rows as Record<string, unknown>[];

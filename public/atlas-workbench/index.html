@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>投放工作台 · Adorbit</title>
+<link rel="stylesheet" href="/atlas-workbench/styles.css" />
+</head>
+<body>
+<div class="app">
+  <!-- Sidebar -->
+  <aside class="sidebar">
+    <div class="sidebar-header">
+      <div class="brand">
+        <span class="brand-mark"><i data-lucide="rocket"></i></span>
+        <span class="brand-text"><b>Adorbit</b><small>PT 投放 · Google</small></span>
+      </div>
+      <button class="btn btn-ghost btn-icon-sm" title="收起侧栏"><i data-lucide="panel-left"></i></button>
+    </div>
+    <div class="sidebar-group">
+      <div class="sidebar-group-label">工作区</div>
+      <nav class="sidebar-menu">
+        <a class="sidebar-menu-button" data-active="true" data-nav="home"><i data-lucide="layout-dashboard"></i>投放工作台</a>
+        <a class="sidebar-menu-button" data-nav="data"><i data-lucide="chart-column"></i>投放数据中心</a>
+        <a class="sidebar-menu-button" data-nav="monitor"><i data-lucide="activity"></i>监控与诊断</a>
+        <a class="sidebar-menu-button" data-nav="cms"><i data-lucide="megaphone"></i>广告投放管理</a>
+        <a class="sidebar-menu-button" data-nav="creative"><i data-lucide="image"></i>创意与素材</a>
+        <a class="sidebar-menu-button" data-nav="kb"><i data-lucide="book-open"></i>投放知识库</a>
+      </nav>
+    </div>
+    <div class="sidebar-footer">
+      <a class="sidebar-menu-button" data-nav="settings"><i data-lucide="settings"></i>设置</a>
+      <div class="sidebar-user">
+        <span class="avatar"><span class="avatar-fallback">X</span></span>
+        <span class="user-text"><b>Xode</b><small>投放优化师</small></span>
+        <i data-lucide="chevrons-up-down" class="muted-icon"></i>
+      </div>
+    </div>
+  </aside>
+
+  <!-- 主工作区 -->
+  <main class="main">
+    <header class="top">
+      <div class="top-title">
+        <h1>投放工作台</h1>
+      </div>
+      <div class="top-right">
+        <span class="date-chip"><i data-lucide="calendar"></i>12 月 21 日 · 周一</span>
+        <button class="btn btn-outline btn-icon bell" id="bell" title="近期操作"><i data-lucide="bell"></i><b></b></button>
+      </div>
+    </header>
+
+    <section class="row-1">
+      <div class="card brief">
+        <div class="card-header">
+          <div class="card-title-lg">早上好，Xode <span class="badge badge-soft"><i data-lucide="sparkles"></i>Adorbit 晨报</span></div>
+          <div class="card-description">Adorbit 在 08:30 看过了昨天的数据，这三件事值得你先看</div>
+          <div class="card-action"><button class="btn btn-ghost btn-sm" data-act="fullBrief">完整简报<i data-lucide="chevron-right"></i></button></div>
+        </div>
+        <ul class="brief-list" id="briefList"></ul>
+        <div class="sun"></div>
+      </div>
+      <div class="card goal" id="goalCard">
+        <div class="card-header">
+          <div class="card-title">本月目标</div>
+          <div class="card-action"><button class="btn btn-ghost btn-sm" data-act="goal">Google 整体<i data-lucide="chevron-right"></i></button></div>
+        </div>
+        <div class="goal-body">
+          <div class="stat">
+            <span class="stat-label">首存人数 FD</span>
+            <span class="stat-value"><b id="goalFd"></b><span id="goalFdT"></span></span>
+          </div>
+          <div class="progress"><i id="goalBar"></i><em id="goalPace" title="按时间进度应达到"></em></div>
+          <div class="stat">
+            <span class="stat-label">首存成本 CPFD</span>
+            <span class="stat-value"><b id="goalCpfd"></b><span id="goalCpfdT"></span></span>
+          </div>
+          <div class="alert" id="goalHint"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card report">
+      <div class="card-header report-head">
+        <div class="card-title">我的投放日报</div>
+        <div class="tabs-list"><button class="tabs-trigger" data-state="active">按日期</button><button class="tabs-trigger">按系列</button></div>
+        <div class="card-action filters">
+          <button class="select-trigger">产品<b>PT</b><i data-lucide="chevron-down"></i></button>
+          <button class="select-trigger">全部账户<i data-lucide="chevron-down"></i></button>
+          <button class="select-trigger">全部 Campaign<i data-lucide="chevron-down"></i></button>
+          <button class="select-trigger"><i data-lucide="calendar"></i>12/19 – 12/20<i data-lucide="chevron-down"></i></button>
+          <span class="vsep"></span>
+          <button class="btn btn-ghost btn-icon" title="列设置"><i data-lucide="sliders-horizontal"></i></button>
+          <button class="btn btn-ghost btn-icon" title="全屏"><i data-lucide="maximize-2"></i></button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="grid" id="grid"></table>
+      </div>
+      <div class="report-foot">
+        <span><i class="dot"></i>Adorbit 标记的变化 · 悬停查看，点击追问</span>
+        <span class="muted">BI 数据按产品汇总</span>
+        <span class="muted right"><i data-lucide="refresh-cw"></i>数据更新于 08:45 · 来源 decision 库缓存</span>
+      </div>
+      <div class="select-bar" id="selectBar">
+        <span id="selCount"></span>
+        <span class="sb-sep"></span>
+        <button data-act="compareSel"><i data-lucide="git-compare"></i>对比</button>
+        <button data-act="whySel"><i data-lucide="search"></i>看原因</button>
+        <button data-act="planSel" class="primary"><i data-lucide="sparkles"></i>准备调整方案</button>
+        <button class="x" data-act="clearSel" title="清除选择"><i data-lucide="x"></i></button>
+      </div>
+    </section>
+
+    <section class="row-3">
+      <div class="card mini" data-act="monitor">
+        <span class="mini-ico"><i data-lucide="activity"></i></span>
+        <div class="mini-text"><b>智能盯盘 <span class="live"></span></b><span class="muted" id="monitorText"></span></div>
+        <span class="right" id="monitorRight"></span><i data-lucide="chevron-right" class="muted-icon"></i>
+      </div>
+      <div class="card mini" data-act="todos">
+        <span class="mini-ico"><i data-lucide="list-todo"></i></span>
+        <div class="mini-text"><b>待办与跟踪</b><span class="muted" id="todoText"></span></div>
+        <span class="right link">全部待办</span><i data-lucide="chevron-right" class="muted-icon"></i>
+      </div>
+    </section>
+  </main>
+
+  <!-- Adorbit -->
+  <aside class="Adorbit">
+    <div class="Adorbit-head">
+      <span class="avatar avatar-ai"><i data-lucide="sparkles"></i></span>
+      <div class="Adorbit-title"><b>Adorbit</b><small><span class="online"></span>归因 · 决策 · Campaign 管理</small></div>
+      <div class="Adorbit-tools">
+        <button class="btn btn-ghost btn-icon" data-act="newChat" title="新对话"><i data-lucide="square-pen"></i></button>
+        <button class="btn btn-ghost btn-icon" data-act="opsDrawer" title="近期操作"><i data-lucide="history"></i></button>
+      </div>
+    </div>
+    <div class="ctx" id="ctx" title="Adorbit 会基于这里关联的数据回答"></div>
+    <div class="chat" id="chat"></div>
+    <div class="followups" id="followups"></div>
+    <div class="input-group">
+      <textarea id="input" rows="2" placeholder="和 Adorbit 讨论当前数据…"></textarea>
+      <div class="input-group-addon">
+        <button class="btn btn-ghost btn-icon-sm" title="添加附件"><i data-lucide="plus"></i></button>
+        <span class="route-hint" id="routeHint"></span>
+        <span class="kbd-hint"><kbd>Enter</kbd> 发送</span>
+        <button class="btn btn-ghost btn-icon-sm" title="语音"><i data-lucide="mic"></i></button>
+        <button class="btn btn-primary btn-icon-sm send" id="send" title="发送"><i data-lucide="arrow-up"></i></button>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<div class="popover" id="pop"></div>
+<div class="sheet" id="drawer"></div>
+<div class="toaster" id="toast"></div>
+
+<script src="/atlas-workbench/icons.js"></script>
+<script src="/atlas-workbench/data.js"></script>
+<script>hydrateIcons();</script>
+<script src="/atlas-workbench/app.js"></script>
+</body>
+</html>

@@ -34,6 +34,11 @@ const nextConfig: NextConfig = {
         source: "/mcp",
         destination: process.env.CAUSE_MCP_PROXY_TARGET ?? "http://mcp:3101/mcp",
       },
+      // 投放工作台静态演示页（public/atlas-workbench），/atlas-workbench 直接展示整页
+      {
+        source: "/atlas-workbench",
+        destination: "/atlas-workbench/index.html",
+      },
     ];
   },
   async headers() {
