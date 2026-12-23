@@ -397,10 +397,14 @@ export interface AgentContext {
   businessDate: string;
 }
 
+export async function agentOperatorDescription(): Promise<string> {
+  return googleAdsOperatorDescription(await scopedSemanticModels("google_ads"));
+}
+
 export async function agentContext(): Promise<AgentContext> {
   const [tablesHint, operatorDescription] = await Promise.all([
     runtimeTablesHint("google_ads"),
-    scopedSemanticModels("google_ads").then(googleAdsOperatorDescription),
+    agentOperatorDescription(),
   ]);
   const utc8 = new Date(Date.now() + 8 * 3_600_000);
   return {

@@ -533,17 +533,17 @@ model McpCallLog {
 
 // ─── 每日数据报告订阅 ──────────────────────────────────────────────────────────────
 
-/// 每日数据报告订阅：经 Lark 私聊接收 PDF 日报的企业邮箱，以及订阅的报告（Google Ads / Adjust）
+/// 每日数据报告订阅：经 Lark 接收每日投放日报的企业邮箱或群 ID
 /// 定时发送（scripts/send-daily-reports.ts）与管理页「立即发送」共用；最近一次发送结果回写到本表
 model ReportSubscription {
   id           String    @id // report_sub_xxx
   email        String    @unique // 统一小写
   name         String    @default("") // 备注（收件人姓名/职务）
-  googleReport Boolean   @default(true) @map("google_report")
-  adjustReport Boolean   @default(true) @map("adjust_report")
+  googleReport Boolean   @default(true) @map("google_report") // 已停用：2026-12-23 起日报合并为一份，保留列仅为不删历史数据
+  adjustReport Boolean   @default(true) @map("adjust_report") // 已停用，同上
   enabled      Boolean   @default(true) // 是否参与每日定时发送
   lastSentAt   DateTime? @map("last_sent_at") @db.Timestamptz(3)
-  lastStatus   String?   @map("last_status") // sent / skipped / failed
+  lastStatus   String?   @map("last_status") // sending（立即发送受理后）/ sent / skipped / failed
   lastError    String?   @map("last_error") @db.Text
   createdBy    String?   @map("created_by")
   createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)

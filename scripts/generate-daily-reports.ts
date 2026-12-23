@@ -1,11 +1,12 @@
 /**
- * 生成每日 PDF 报表到本地（CLI 入口，不发送）：Google Ads 与 Adjust 各一份
+ * 生成投放日报到本地（CLI 入口，不发送）
  *
- * 运行：npx tsx scripts/generate-daily-reports.ts [--date YYYY-MM-DD] [--out 目录] [--only google|adjust]
- *   --date  统计截止日（默认 UTC+8 的昨天），报表覆盖截止日向前 14 天并对比再往前 14 天
- *   --out   输出目录（默认 .reports/，已被 gitignore 忽略）
- *   --only  只生成其中一份（缺省两份都生成）
- * 产物：google-ads-daily-<date>.pdf / adjust-daily-<date>.pdf 与同名 .html（便于浏览器预览排版）
+ * 运行：npx tsx scripts/generate-daily-reports.ts [--date YYYY-MM-DD] [--out 目录] [--google]
+ *   --date    统计截止日（默认 UTC+8 的昨天）
+ *   --out     输出目录（默认 .reports/，已被 gitignore 忽略）
+ *   --google  改为生成 Google Ads 近 14 天日报 PDF（2026-12-23 起不再随 Lark 发送，仅供本地查看）
+ * 产物：详细数据 channel-detail-<date>.pdf 与总体情况图 channel-overview-<date>.png；
+ *      --google 时为 google-ads-daily-<date>.pdf
  * 发送到 Lark 见 scripts/send-daily-reports.ts。
  */
 import { mkdir, writeFile } from "node:fs/promises";
@@ -20,31 +21,34 @@ const argOf = (flag: string) => {
 
 // 动态导入：确保 .env 先于 env 校验加载
 const { yesterdayUtc8 } = await import("../lib/server/reports/daily-report-core");
-const { buildDailyReports } = await import("../lib/server/reports/daily-report-delivery");
-const { renderPdfs } = await import("../lib/server/reports/pdf");
-
 const endDate = argOf("--date") ?? yesterdayUtc8();
 const outDir = resolve(argOf("--out") ?? ".reports");
-const only = argOf("--only");
-if (only && only !== "google" && only !== "adjust") {
-  console.error("--only 只能是 google 或 adjust");
-  process.exit(1);
+
+async function save(file: { fileName: string; data: Uint8Array }) {
+  await mkdir(outDir, { recursive: true });
+  await writeFile(join(outDir, file.fileName), file.data);
+  console.log(`✅ 已生成：${join(outDir, file.fileName)}`);
 }
 
 try {
-  console.log(`→ 取数并渲染（截止 ${endDate}，近 14 天 + 对比前 14 天）...`);
-  const built = await buildDailyReports(endDate, only ? [only as "google" | "adjust"] : undefined);
-  const pdfs = await renderPdfs(built.map((b) => b.html));
-  await mkdir(outDir, { recursive: true });
-  for (const [i, b] of built.entries()) {
-    const pdfPath = join(outDir, b.fileName);
-    await writeFile(pdfPath.replace(/\.pdf$/, ".html"), b.html, "utf8");
-    await writeFile(pdfPath, pdfs[i]!);
-    console.log(`✅ 已生成：${pdfPath}`);
-    console.log(`   综述（${b.summary.source === "ai" ? "大模型生成" : `规则兜底：${b.summary.reason}`}）：${b.summary.text}`);
+  console.log(`→ 取数并渲染（截止 ${endDate}）...`);
+  if (process.argv.includes("--google")) {
+    const { GOOGLE_ADS_LAYOUT, loadGoogleAdsDailyReport, renderGoogleAdsDailyReportHtml } = await import("../lib/server/reports/google-ads-daily-report");
+    const { summarizeReport } = await import("../lib/server/reports/report-summary");
+    const { renderPdfs } = await import("../lib/server/reports/pdf");
+    const report = await loadGoogleAdsDailyReport(endDate);
+    const summary = await summarizeReport("Google Ads 投放日报", report, GOOGLE_ADS_LAYOUT);
+    const [data] = await renderPdfs([renderGoogleAdsDailyReportHtml(report, summary.text)]);
+    await save({ fileName: `google-ads-daily-${endDate}.pdf`, data: data! });
+  } else {
+    const { buildDailyReport } = await import("../lib/server/reports/daily-report-delivery");
+    const report = await buildDailyReport(endDate, { log: console.log });
+    await save(report.pdf);
+    if (report.image) await save(report.image);
+    console.log(report.summary);
   }
   process.exit(0);
 } catch (err) {
-  console.error("生成每日报表失败:", err instanceof Error ? err.message : err);
+  console.error("生成日报失败:", err instanceof Error ? err.message : err);
   process.exit(1);
 }

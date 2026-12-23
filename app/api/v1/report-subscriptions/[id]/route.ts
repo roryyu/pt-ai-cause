@@ -6,32 +6,27 @@ import { SUBSCRIPTION_SELECT } from "@/lib/server/reports/report-subscriptions";
 
 export const runtime = "nodejs";
 
-/** 修改订阅（部分字段）；合并后仍须至少订阅一份报告 */
+/** 修改订阅（部分字段） */
 const UpdateSubscriptionSchema = z
   .object({
     email: z.string().min(1).max(254),
     name: z.string().trim().max(100),
-    googleReport: z.boolean(),
-    adjustReport: z.boolean(),
     enabled: z.boolean(),
   })
   .partial();
 
-/** PATCH /api/v1/report-subscriptions/:id — 修改邮箱、备注、订阅的报告或启用状态 */
+/** PATCH /api/v1/report-subscriptions/:id — 修改邮箱、备注或启用状态 */
 export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
     await requireActor(request);
     const { id } = await params;
     const input = UpdateSubscriptionSchema.parse(await readJson<unknown>(request));
-    const current = await prisma.reportSubscription.findUnique({ where: { id }, select: { email: true, googleReport: true, adjustReport: true } });
+    const current = await prisma.reportSubscription.findUnique({ where: { id }, select: { email: true } });
     if (!current) throw new ApiError(404, "REPORT_SUBSCRIPTION_NOT_FOUND", "订阅不存在或已删除");
 
     const email = input.email === undefined ? undefined : normalizeRecipient(input.email);
     if (email && email !== current.email && (await prisma.reportSubscription.findUnique({ where: { email }, select: { id: true } }))) {
       throw new ApiError(409, "REPORT_SUBSCRIPTION_EXISTS", `${email} 已绑定`);
-    }
-    if (!(input.googleReport ?? current.googleReport) && !(input.adjustReport ?? current.adjustReport)) {
-      throw new ApiError(400, "REPORT_SUBSCRIPTION_EMPTY", "至少选择一份报告");
     }
     const subscription = await prisma.reportSubscription.update({
       where: { id },

@@ -1,7 +1,7 @@
 /**
- * 每日 PDF 报表单测（Google Ads / Adjust 共用内核）：
+ * Google Ads 每日 PDF 报表单测（含报表内核；Adjust 见 channel-overview.test.ts）：
  * 窗口计算、变化率与 ±20% 着色阈值、报表组装（运行中过滤 / 窗口归属 / 合计 / 全零折叠）、
- * HTML 渲染（转义、着色类名、无花费占位）、两个数据源的取数 SQL、SVG 折线图。
+ * HTML 渲染（转义、着色类名、无花费占位）、取数 SQL、SVG 折线图。
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -26,8 +26,7 @@ import {
   type ReportMeta,
 } from "@/lib/server/reports/daily-report-core";
 import { REPORT_EVENT_MAP, loadGoogleAdsDailyReport, renderGoogleAdsDailyReportHtml } from "@/lib/server/reports/google-ads-daily-report";
-import { loadAdjustDailyReport, networkSubtitle, renderAdjustDailyReportHtml } from "@/lib/server/reports/adjust-daily-report";
-import { niceTicks, renderLineChart } from "@/lib/server/reports/svg-line-chart";
+import { logTicks, niceTicks, renderLineChart } from "@/lib/server/reports/svg-line-chart";
 
 const META: ReportMeta = { title: "测试日报", scopeLabel: "运行中 Campaign", currency: "USD", source: "test", notesHtml: "口径" };
 
@@ -172,43 +171,6 @@ describe("取数 SQL", () => {
     ]);
     expect(renderGoogleAdsDailyReportHtml(r)).toContain("Google Ads 投放日报");
   });
-
-  it("Adjust：按渠道（network）汇总，两次查询都排除名称含 google 的渠道", async () => {
-    mocks.prisma.$queryRawUnsafe
-      .mockResolvedValueOnce([
-        { network: "Chuanyin Ads", campaigns: 12 },
-        { network: "Organic", campaigns: 0 },
-      ])
-      .mockResolvedValueOnce([
-        { statDate: "2026-12-01", key: "Chuanyin Ads", installs: 900, registers: 80, firstDeposits: 30, cost: 0 },
-        { statDate: "2026-11-20", key: "Chuanyin Ads", installs: 800, registers: 70, firstDeposits: 50, cost: 0 },
-        { statDate: "2026-12-02", key: "Organic", installs: 500, registers: 90, firstDeposits: 40, cost: 0 },
-      ]);
-    const r = await loadAdjustDailyReport("2026-12-13");
-    expect(r.rows.map((x) => [x.name, x.subtitle])).toEqual([["Organic", ""], ["Chuanyin Ads", "12 个计划"]]);
-    expect(r.rows[1]!.tone).toBe("down");
-    for (const [sql] of mocks.prisma.$queryRawUnsafe.mock.calls) {
-      expect(sql).toContain("a.network NOT ILIKE '%google%'");
-      expect(sql).not.toContain("google_ads_daily");
-    }
-    expect(mocks.prisma.$queryRawUnsafe.mock.calls[1]![0]).toContain("GROUP BY a.stat_date, a.network");
-    expect(mocks.prisma.$queryRawUnsafe.mock.calls[0]!.slice(1)).toEqual(["2026-11-30", "2026-12-13"]);
-    expect(mocks.prisma.$queryRawUnsafe.mock.calls[1]!.slice(1)).toEqual(["2026-11-16", "2026-12-13"]);
-    const html = renderAdjustDailyReportHtml(r);
-    expect(html).toContain("Adjust 投放日报");
-    expect(html).toContain("<th style=\"width:40%\">渠道</th>");
-    expect(html).toContain("合计（2 个渠道）");
-    expect(html).toContain("未接入成本数据");
-    // 无花费版式：3 个 KPI、三张独立折线图、表格无花费列
-    expect(html).toContain("repeat(3, 1fr)");
-    for (const h of ["安装趋势", "注册趋势", "首充趋势"]) expect(html).toContain(h);
-    expect(html).not.toContain("kpi-label\">单个首充花费");
-    expect(html).not.toContain("单个首充花费趋势");
-    expect(html).not.toContain("<th>花费");
-    expect(html).not.toContain("币种 USD");
-    expect((html.match(/<svg /g) ?? []).length).toBe(3);
-    expect(networkSubtitle(0)).toBe("");
-  });
 });
 
 describe("报告综述 buildOverview", () => {
@@ -280,5 +242,18 @@ describe("SVG 折线图", () => {
     const labelYs = [...svg.matchAll(/<text x="[\d.]+" y="([\d.]+)" dy="3.5" class="endlabel"/g)].map((m) => Number(m[1]));
     expect(labelYs).toHaveLength(2);
     expect(Math.abs(labelYs[0]! - labelYs[1]!)).toBeGreaterThanOrEqual(12);
+  });
+});
+
+describe("对数轴折线图", () => {
+  it("刻度为 1/2/5×10^n 且包住数据；等比变化等高，非正数断开", () => {
+    expect(logTicks(24_320, 482_981)).toEqual([20_000, 50_000, 100_000, 200_000, 500_000]);
+    expect(logTicks(100, 100)).toEqual([100, 200]);
+    expect(logTicks(Infinity, -Infinity)).toEqual([1, 10]);
+    const svg = renderLineChart({ labels: ["a", "b", "c", "d"], series: [{ name: "x", color: "#000", values: [10, 100, 1000, 0] }], log: true, endNames: true });
+    const ys = [...svg.matchAll(/<circle cx="[\d.]+" cy="([\d.]+)"/g)].map((m) => Number(m[1]));
+    expect(ys).toHaveLength(3);
+    expect(ys[0]! - ys[1]!).toBeCloseTo(ys[1]! - ys[2]!, 0);
+    expect(svg).toContain(">x 1,000</text>");
   });
 });

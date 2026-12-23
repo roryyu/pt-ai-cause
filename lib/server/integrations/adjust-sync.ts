@@ -15,6 +15,7 @@
  * 3. **按天分块**拉取 `/csv_report`（day×network×country_code×os_name×campaign_network 5 维粒度，
  *    17 个可加指标；单日 5 维实测 ~24s，故 1 天/请求，超时 90s；429/5xx 指数退避重试）
  * 4. CSV 解析（connectors/csv.ts，去 BOM + 数值推断）→ 幂等 upsert 至 data.adjust_daily_metrics
+ *    另按 day×app×network 拉取安装/注册/首存 → data.adjust_daily_app_metrics（渠道总体情况表按包名归类用）
  * 5. 挂载自定义语义模型「Adjust 投放日指标」（cause.semantic_models，17 指标/5 维）
  * 6. 补录 Adjust 口径指标定义（cause.metrics，含派生率 formula 目录，ON CONFLICT 幂等）
  *
@@ -113,6 +114,8 @@ export interface AdjustSyncOptions {
   utcOffset?: string;
   /** 清空重建：DROP TABLE 后按最新 5 维 DDL 重建再回补（PK 变更/全量重同步用） */
   reset?: boolean;
+  /** 只同步应用包日表（data.adjust_daily_app_metrics），跳过 5 维主表与语义层；首次上线回补用 */
+  appOnly?: boolean;
   /** 进度日志回调（CLI / API 各自的输出通道） */
   onLog?: (message: string) => void;
 }
@@ -124,6 +127,8 @@ export interface AdjustSyncResult {
   utcOffset: string;
   /** 本次 upsert 行数（各分块累加） */
   upserted: number;
+  /** 应用包日表（data.adjust_daily_app_metrics）本次 upsert 行数 */
+  appUpserted: number;
   /** 分块（天）总数 */
   chunks: number;
   /** 重试后仍失败、已跳过的分块（可单独重跑） */
@@ -352,6 +357,102 @@ async function upsertRecords(records: Record<string, unknown>[]): Promise<number
   return upserted;
 }
 
+// ─── 应用包日表（day×app×network） ─────────────────────────────────────────────
+
+/** 应用包日表每次请求覆盖的天数（3 维粒度行数少，实测 52 天约 25s） */
+const APP_CHUNK_DAYS = 30;
+
+/** 应用包日表请求参数 */
+export function buildAppReportParams(datePeriod: string, utcOffset: string): Record<string, string> {
+  return {
+    dimensions: "day,app,network",
+    metrics: "installs,register_events,firstdeposit_events",
+    date_period: datePeriod,
+    utc_offset: utcOffset,
+  };
+}
+
+/** 把单日分块（旧→新，形如 a:a）合并为每 30 天一个区间 */
+export function mergeDayChunks(chunks: string[], size = APP_CHUNK_DAYS): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < chunks.length; i += size) {
+    const part = chunks.slice(i, i + size);
+    out.push(`${part[0]!.split(":")[0]}:${part.at(-1)!.split(":")[1]}`);
+  }
+  return out;
+}
+
+/** 幂等建表（与迁移 20261223100000_adjust_daily_app_metrics 一致） */
+async function ensureAppTable(): Promise<void> {
+  await prisma.$executeRawUnsafe(`
+    CREATE TABLE IF NOT EXISTS data.adjust_daily_app_metrics (
+      stat_date         DATE NOT NULL,
+      app               TEXT NOT NULL,
+      network           TEXT NOT NULL,
+      installs          BIGINT NOT NULL DEFAULT 0,
+      register_cnt      BIGINT NOT NULL DEFAULT 0,
+      first_deposit_cnt BIGINT NOT NULL DEFAULT 0,
+      synced_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (stat_date, app, network)
+    )
+  `);
+}
+
+const toCount = (v: unknown): number => {
+  const n = Number(v ?? 0);
+  return Number.isFinite(n) ? Math.round(n) : 0;
+};
+
+/** 拉取一个区间并 upsert 应用包日表，返回行数 */
+async function syncAppChunk(base: string, period: string, utcOffset: string, token: string): Promise<number> {
+  const res = await rsFetch(base, "csv_report", buildAppReportParams(period, utcOffset), token);
+  if (res.status === 204) return 0;
+  if (!res.ok) throw new Error(`Adjust API HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const records = csvTableToObjects(parseCsvTable(await res.text())).filter((r) => r["day"] && r["app"] && r["network"]);
+  let n = 0;
+  for (let i = 0; i < records.length; i += BATCH) {
+    const chunk = records.slice(i, i + BATCH);
+    const placeholders = chunk
+      .map((_, ri) => `(${Array.from({ length: 6 }, (_, ci) => `$${ri * 6 + ci + 1}`).join(",")}, now())`)
+      .join(",");
+    n += await prisma.$executeRawUnsafe(
+      `INSERT INTO data.adjust_daily_app_metrics (stat_date, app, network, installs, register_cnt, first_deposit_cnt, synced_at)
+       VALUES ${placeholders}
+       ON CONFLICT (stat_date, app, network) DO UPDATE SET
+         installs = EXCLUDED.installs, register_cnt = EXCLUDED.register_cnt,
+         first_deposit_cnt = EXCLUDED.first_deposit_cnt, synced_at = now()`,
+      ...chunk.flatMap((r) => [
+        String(r["day"]), String(r["app"]), String(r["network"]),
+        toCount(r["installs"]), toCount(r["register_events"]), toCount(r["firstdeposit_events"]),
+      ]),
+    );
+  }
+  return n;
+}
+
+/** 同步应用包日表；单个区间失败只告警，不影响 5 维主表 */
+async function syncAppTable(ctx: { base: string; chunks: string[]; utcOffset: string; token: string; log: (m: string) => void }) {
+  const periods = mergeDayChunks(ctx.chunks);
+  const failed: string[] = [];
+  const warnings: string[] = [];
+  let upserted = 0;
+  ctx.log("→ 同步 data.adjust_daily_app_metrics（日×应用包×渠道）...");
+  await ensureAppTable();
+  for (const period of periods) {
+    try {
+      const n = await syncAppChunk(ctx.base, period, ctx.utcOffset, ctx.token);
+      upserted += n;
+      ctx.log(`   ${period}：upsert ${n} 行`);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      failed.push(period);
+      warnings.push(`应用包日表 ${period} 同步失败（可用 --app-only 单独重跑）：${msg}`);
+      ctx.log(`   ⚠️ ${period} 失败：${msg}`);
+    }
+  }
+  return { periods, upserted, failed, warnings };
+}
+
 // ─── 主流程 ───────────────────────────────────────────────────────────────────
 
 export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<AdjustSyncResult> {
@@ -371,6 +472,16 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
   const chunks = useRange ? buildDateRangeChunks(options.from!, options.to!) : buildDayChunks(days);
   const datePeriod = useRange ? `${options.from}:${options.to}` : `-${days}d:-1d`;
   const warnings: string[] = [];
+
+  if (options.appOnly) {
+    const app = await syncAppTable({ base, chunks, utcOffset, token, log });
+    log(`✅ 应用包日表同步完成：upsert ${app.upserted} 行，失败 ${app.failed.length} 个区间`);
+    return {
+      ok: app.failed.length === 0,
+      datePeriod, utcOffset, upserted: 0, appUpserted: app.upserted,
+      chunks: app.periods.length, failedDays: app.failed, warnings: app.warnings,
+    };
+  }
 
   // ─── 1. 事件 slug 动态校验（上游改名预警，不阻断同步） ──────────────────
   // 报表指标 slug 约定：{事件id}_events；/events 终端返回事件 id（无 _events 后缀）
@@ -436,6 +547,10 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
       log(`   ⚠️ ${chunk} 失败：${msg}`);
     }
   }
+
+  // 应用包日表：渠道总体情况表用，失败只告警
+  const app = await syncAppTable({ base, chunks, utcOffset, token, log });
+  warnings.push(...app.warnings);
 
   // ─── 4. 语义模型挂载（先删后插，幂等；17 指标 / 5 维） ────────────────────
   log("→ 挂载语义模型「Adjust 投放日指标」（cause.semantic_models）...");
@@ -545,7 +660,7 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
   const skipped = upserted === 0 && failedDays.length === 0 ? "区间无数据" : undefined;
   return {
     ok: failedDays.length < chunks.length,
-    datePeriod, utcOffset, upserted,
+    datePeriod, utcOffset, upserted, appUpserted: app.upserted,
     chunks: chunks.length, failedDays,
     ...(skipped ? { skipped } : {}),
     warnings, totals: totalsOut,

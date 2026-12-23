@@ -141,12 +141,13 @@ LIMIT 10000
    - 返回 204 表示那天没有数据，跳过。
    - CSV 解析用 `connectors/csv.ts`，会去掉 BOM 并推断数值；`day`、`network`、`country_code` 为空的行会被剔除。
    - 每批 400 行 upsert。
+   - 随后另拉一份 `day, app, network`（安装、注册、首存，每次请求最多 30 天），写入 `data.adjust_daily_app_metrics`，供渠道总体情况图按包名归类；失败只告警，不影响主表。
 4. **挂载语义模型**：「Adjust 投放日指标」（`semantic_model_adjust_daily`，17 指标、5 维），先删后插。
    - 关联已登记的 API 数据源「Adjust 报告服务」，用于血缘追溯。
 5. **登记口径指标**：写入 `cause.metrics`，包括基础指标和派生率目录（FD 转化率、CTR、eCPI 等，公式仅作口径说明）。
 6. **验证**：打印库内天数、行数、总安装、总首充、总花费。
 
-参数：`--days N`（默认 3）、`--from / --to`、`--reset`。HTTP 接口 `POST /api/v1/syncs/adjust` 参数相同。
+参数：`--days N`（默认 3）、`--from / --to`、`--reset`、`--app-only`（只同步 `data.adjust_daily_app_metrics`）。HTTP 接口 `POST /api/v1/syncs/adjust` 参数相同（`appOnly`）。
 
 ### 4.2 设计原因
 

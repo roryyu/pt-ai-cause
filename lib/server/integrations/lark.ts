@@ -38,6 +38,9 @@ const messageSchema = z.object({ data: z.object({ message_id: z.string().min(1) 
 const fileSchema = z.object({ data: z.object({ file_key: z.string().min(1) }) });
 /** Lark 文件上传上限 30MB。 */
 const MAX_FILE_BYTES = 30 * 1024 * 1024;
+const imageSchema = z.object({ data: z.object({ image_key: z.string().min(1) }) });
+/** Lark 图片上传上限 10MB。 */
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const batchIdSchema = z.object({
   data: z.object({
     user_list: z.array(z.object({ email: z.string().optional(), user_id: z.string().optional().nullable() })).default([]),
@@ -302,7 +305,7 @@ export function createLarkClient(config: { appId: string; appSecret: string }, f
   }
 
   /** 以 open_id 私聊发送任意类型消息，返回 message_id。 */
-  async function sendMessage(to: { type: "open_id" | "chat_id"; id: string }, msgType: "text" | "file", content: unknown, uuid: string): Promise<string> {
+  async function sendMessage(to: { type: "open_id" | "chat_id"; id: string }, msgType: "text" | "file" | "image", content: unknown, uuid: string): Promise<string> {
     const result = messageSchema.safeParse(await request("POST", `/im/v1/messages?receive_id_type=${to.type}`, {
       receive_id: to.id,
       msg_type: msgType,
@@ -332,6 +335,23 @@ export function createLarkClient(config: { appId: string; appSecret: string }, f
       const result = fileSchema.safeParse(await request("POST", "/im/v1/files", form, await token()));
       if (!result.success) throw new ApiError(503, "LARK_INVALID_FILE_RESPONSE", "Lark 未返回 file_key", true);
       return result.data.data.file_key;
+    },
+    /** 上传消息图片（POST /im/v1/images），返回 image_key；同一图片可发给多个收件人。权限同文件上传（im:resource）。 */
+    async uploadImage(input: { fileName: string; data: Uint8Array }): Promise<string> {
+      if (input.data.byteLength === 0 || input.data.byteLength > MAX_IMAGE_BYTES) {
+        throw new ApiError(400, "LARK_FILE_SIZE", "Lark 图片须大于 0 且不超过 10MB", false);
+      }
+      const form = new FormData();
+      form.append("image_type", "message");
+      form.append("image", new Blob([new Uint8Array(input.data)]), input.fileName);
+      const result = imageSchema.safeParse(await request("POST", "/im/v1/images", form, await token()));
+      if (!result.success) throw new ApiError(503, "LARK_INVALID_FILE_RESPONSE", "Lark 未返回 image_key", true);
+      return result.data.data.image_key;
+    },
+    /** 发送已上传的图片：email 为邮箱时私聊对应成员，为群 ID（oc_）时发到群里。 */
+    async sendImage(input: { email: string; imageKey: string; uuid: string }): Promise<{ messageId: string; openId?: string }> {
+      const to = await target(input.email);
+      return { messageId: await sendMessage(to, "image", { image_key: input.imageKey }, input.uuid), ...(to.type === "open_id" ? { openId: to.id } : {}) };
     },
     /** 发送已上传的文件：email 为邮箱时私聊对应成员，为群 ID（oc_）时发到群里。 */
     async sendFile(input: { email: string; fileKey: string; uuid: string }): Promise<{ messageId: string; openId?: string }> {

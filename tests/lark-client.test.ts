@@ -225,4 +225,19 @@ describe("Lark 应用机器人客户端", () => {
     await expect(createLarkClient(credentials, fetcher).uploadFile({ fileName: "a.pdf", fileType: "pdf", data: new Uint8Array([1]) }))
       .rejects.toMatchObject({ code: "LARK_INVALID_FILE_RESPONSE", retryable: true });
   });
+
+  it("图片：以 image_type=message 上传取 image_key，再发 image 消息；空图直接拒绝", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(token())
+      .mockResolvedValueOnce(json({ code: 0, data: { image_key: "img_fixture" } })).mockResolvedValueOnce(sent());
+    const client = createLarkClient(credentials, fetcher);
+    await expect(client.uploadImage({ fileName: "a.png", data: new Uint8Array() })).rejects.toMatchObject({ code: "LARK_FILE_SIZE", retryable: false });
+    const key = await client.uploadImage({ fileName: "a.png", data: new Uint8Array([1]) });
+    expect(key).toBe("img_fixture");
+    expect(String(fetcher.mock.calls[1]![0])).toContain("/im/v1/images");
+    expect((fetcher.mock.calls[1]![1]!.body as FormData).get("image_type")).toBe("message");
+    await client.sendImage({ email: "oc_group01", imageKey: key, uuid: input.uuid });
+    expect(JSON.parse(String(fetcher.mock.calls[2]![1]!.body))).toEqual({
+      receive_id: "oc_group01", msg_type: "image", content: JSON.stringify({ image_key: "img_fixture" }), uuid: input.uuid,
+    });
+  });
 });

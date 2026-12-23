@@ -1,6 +1,6 @@
 /**
- * 每日数据报告 Lark 投递单测：收件人解析、确定性 uuid、单份报告文字消息（标题 + 周期 + 综述）、
- * 发送流程（按订阅逐份「综述 + PDF」、文件只传一次、可重试错误复用 uuid、单人失败不影响他人、当日标记跳过、force 重发）。
+ * 每日投放日报 Lark 投递单测：收件人解析、确定性 uuid、文字消息、发送流程（综述 → 图 → PDF、文件只传一次、
+ * 可重试错误复用 uuid、单人失败不影响他人、当日标记跳过、force 重发）、截图或上传失败降级、缺数据整体失败。
  */
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,30 +10,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/db", () => ({ prisma: { $queryRawUnsafe: vi.fn() }, Prisma: {} }));
 vi.mock("@/lib/env", () => ({ env: { DATABASE_URL: "postgresql://localhost:5432/test?schema=cause" } }));
 
+import { prisma } from "@/lib/db";
 import { ApiError } from "@/lib/server/api-error";
-import { assembleDailyReport } from "@/lib/server/reports/daily-report-core";
+import { listDates } from "@/lib/server/reports/daily-report-core";
 import {
   buildReportText,
   normalizeRecipient,
   parseRecipients,
   reportUuid,
-  sendDailyReports,
-  summaryLog,
+  runDailyReportDelivery,
+  type DailyReport,
   type LarkReportClient,
-  type ReportWithPdf,
+  type RunDeliveryOptions,
 } from "@/lib/server/reports/daily-report-delivery";
 
-const campaigns = [{ key: "A", name: "A", subtitle: "" }];
-const googleReport = assembleDailyReport("2026-12-13", campaigns, [
-  { statDate: "2026-11-20", key: "A", installs: 10, registers: 10, firstDeposits: 10, cost: 100 },
-  { statDate: "2026-12-01", key: "A", installs: 12, registers: 15, firstDeposits: 20, cost: 150 },
-]);
-const adjustReport = assembleDailyReport("2026-12-13", campaigns, []);
-const reports: ReportWithPdf[] = [
-  { kind: "google", report: googleReport, html: "", fileName: "google-ads-daily-2026-12-13.pdf", pdf: new Uint8Array([1]), summary: { text: "G 综述正文。", source: "ai" } },
-  { kind: "adjust", report: adjustReport, html: "", fileName: "adjust-daily-2026-12-13.pdf", pdf: new Uint8Array([2]), summary: { text: "A 综述正文。", source: "rule", reason: "模型调用超时（60s）" } },
-];
-const both = ["google", "adjust"] as const;
+const endDate = "2026-12-13";
+const report: DailyReport = {
+  endDate,
+  summary: "昨日较前日：\nTotal：…",
+  pdf: { fileName: "detail.pdf", data: new Uint8Array([1]) },
+  image: { fileName: "overview.png", data: new Uint8Array([2]) },
+};
 
 function fakeClient(overrides: Partial<LarkReportClient> = {}) {
   let n = 0;
@@ -42,8 +39,15 @@ function fakeClient(overrides: Partial<LarkReportClient> = {}) {
     sendText: vi.fn<LarkReportClient["sendText"]>(async () => ({ messageId: `om_${++n}`, openId: "ou_x" })),
     sendFile: vi.fn<LarkReportClient["sendFile"]>(async () => ({ messageId: `om_${++n}`, openId: "ou_x" })),
   };
+  Object.assign(client, {
+    uploadImage: vi.fn<LarkReportClient["uploadImage"]>(async (f) => `img_${f.fileName}`),
+    sendImage: vi.fn<LarkReportClient["sendImage"]>(async () => ({ messageId: `om_${++n}`, openId: "ou_x" })),
+  });
   // 覆盖项同样传入 vi.fn，保留 mock 类型
-  return Object.assign(client, overrides) as typeof client;
+  return Object.assign(client, overrides) as typeof client & {
+    uploadImage: ReturnType<typeof vi.fn<LarkReportClient["uploadImage"]>>;
+    sendImage: ReturnType<typeof vi.fn<LarkReportClient["sendImage"]>>;
+  };
 }
 
 let dir: string;
@@ -74,82 +78,39 @@ describe("基础函数", () => {
     expect(reportUuid("x", "2026-12-13", "a@b.com", "google")).not.toBe(a);
   });
 
-  it("单份报告文字消息：标题、统计周期、范围与综述，结尾提示 PDF", () => {
-    const g = buildReportText(reports[0]!);
-    expect(g.split("\n")).toEqual([
-      "【Google Ads 投放日报】数据截至 2026-12-13",
-      "统计周期：2026-11-30 ~ 2026-12-13（近 14 天），对比 2026-11-16 ~ 2026-11-29；范围：1 个运行中 Campaign",
-      "",
-      "报告综述：",
-      "G 综述正文。",
-      "",
-      "详见下方 PDF 报告。",
+  it("文字消息：标题、综述与结尾提示，有图时提示见图", () => {
+    expect(buildReportText(report, true).split("\n")).toEqual([
+      "【投放日报】数据截至 2026-12-13", "", "昨日较前日：", "Total：…", "", "渠道总体情况见下图，详细数据见 PDF。",
     ]);
-    const a = buildReportText(reports[1]!);
-    expect(a).toContain("【Adjust 投放日报】");
-    expect(a).toContain("范围：1 个渠道（已排除 Google 渠道）");
-    expect(a).toContain("报告综述：\nA 综述正文。");
-    expect(a).not.toContain("G 综述");
-    expect(summaryLog(reports[0]!)).toBe("Google Ads 综述：大模型生成");
-    expect(summaryLog(reports[1]!)).toBe("Adjust 综述：规则兜底（模型调用超时（60s））");
+    expect(buildReportText(report, false)).toContain("\n详细数据见下方 PDF。");
   });
 });
 
 describe("发送流程", () => {
-  const base = { endDate: "2026-12-13", reports, backoffMs: 0 };
+  const build = vi.fn(async () => report);
+  const run = (client: LarkReportClient, recipients: string[], extra: Partial<RunDeliveryOptions> = {}) =>
+    runDailyReportDelivery({ endDate, recipients, client, markerDir: dir, backoffMs: 0, build, ...extra });
+  beforeEach(() => { build.mockClear(); });
 
-  it("文件只上传一次；每人按报告逐份发送「综述 → PDF」；落标记后同日重跑跳过", async () => {
+  it("每人依次收到综述 → 图 → PDF，文件与图只上传一次；同日重跑跳过已送达的人，全部送达时不再生成", async () => {
     const client = fakeClient();
-    const targets = [{ email: "a@x.com", reports: [...both] }, { email: "b@x.com", reports: [...both] }];
-    const res = await sendDailyReports({ ...base, targets, client, markerDir: dir });
-    expect(res.map((r) => r.status)).toEqual(["sent", "sent"]);
-    expect(res[0]!.messageIds).toHaveLength(4);
-    expect(client.uploadFile).toHaveBeenCalledTimes(2);
-    expect(client.sendText).toHaveBeenCalledTimes(4);
-    expect(client.sendFile).toHaveBeenCalledTimes(4);
-    // 顺序：Google 综述 → Google PDF → Adjust 综述 → Adjust PDF
-    const texts = client.sendText.mock.calls.map((c, i) => ({ at: client.sendText.mock.invocationCallOrder[i]!, msg: `text:${c[0].text.split("\n")[0]}` }));
-    const files = client.sendFile.mock.calls.map((c, i) => ({ at: client.sendFile.mock.invocationCallOrder[i]!, msg: `file:${c[0].fileKey}` }));
-    const order = [...texts, ...files].sort((x, y) => x.at - y.at).slice(0, 4).map((x) => x.msg);
-    expect(order).toEqual([
-      "text:【Google Ads 投放日报】数据截至 2026-12-13",
-      "file:key_google-ads-daily-2026-12-13.pdf",
-      "text:【Adjust 投放日报】数据截至 2026-12-13",
-      "file:key_adjust-daily-2026-12-13.pdf",
-    ]);
-    // 每条消息 uuid 不同（综述按报告区分）
-    expect(new Set(client.sendText.mock.calls.slice(0, 2).map((c) => c[0].uuid)).size).toBe(2);
-    expect(await readdir(join(dir, "2026-12-13"))).toHaveLength(2);
+    const res = await run(client, ["a@x.com", "b@x.com"]);
+    expect(res.map((r) => [r.email, r.status, r.messageIds!.length])).toEqual([["a@x.com", "sent", 3], ["b@x.com", "sent", 3]]);
+    expect(client.uploadFile).toHaveBeenCalledTimes(1);
+    expect(client.uploadImage).toHaveBeenCalledTimes(1);
+    const order = [client.sendText, client.sendImage, client.sendFile].map((f) => f.mock.invocationCallOrder[0]!);
+    expect(order).toEqual([...order].sort((x, y) => x - y));
+    expect(client.sendImage.mock.calls[0]![0].imageKey).toBe("img_overview.png");
+    expect(client.sendFile.mock.calls[0]![0].fileKey).toBe("key_detail.pdf");
+    const uuids = [client.sendText, client.sendImage, client.sendFile].flatMap((f) => (f.mock.calls as Array<[{ uuid: string }]>).map((c) => c[0].uuid));
+    expect(new Set(uuids).size).toBe(6);
 
     const again = fakeClient();
-    const res2 = await sendDailyReports({ ...base, targets: [...targets, { email: "c@x.com", reports: [...both] }], client: again, markerDir: dir });
-    expect(res2.map((r) => r.status)).toEqual(["skipped", "skipped", "sent"]);
-    expect(again.sendText).toHaveBeenCalledTimes(2);
-  });
-
-  it("按订阅发送：只订 Adjust 的人只收 Adjust，且只上传被订阅的文件；未订阅任何报告记为跳过", async () => {
-    const client = fakeClient();
-    const res = await sendDailyReports({
-      ...base,
-      targets: [{ email: "a@x.com", reports: ["adjust"] }, { email: "b@x.com", reports: [] }],
-      client,
-      markerDir: dir,
-    });
-    expect(res.map((r) => r.status)).toEqual(["sent", "skipped"]);
-    expect(res.find((r) => r.email === "b@x.com")!.error).toBe("未订阅任何报告");
-    expect(client.uploadFile).toHaveBeenCalledTimes(1);
-    expect(client.uploadFile.mock.calls[0]![0].fileName).toBe("adjust-daily-2026-12-13.pdf");
-    expect(client.sendFile).toHaveBeenCalledTimes(1);
-    expect(client.sendText).toHaveBeenCalledTimes(1);
-    expect(client.sendText.mock.calls[0]![0].text).toContain("【Adjust 投放日报】");
-  });
-
-  it("全部已发送时不上传文件", async () => {
-    const first = fakeClient();
-    await sendDailyReports({ ...base, targets: [{ email: "a@x.com", reports: [...both] }], client: first, markerDir: dir });
-    const second = fakeClient();
-    await sendDailyReports({ ...base, targets: [{ email: "a@x.com", reports: [...both] }], client: second, markerDir: dir });
-    expect(second.uploadFile).not.toHaveBeenCalled();
+    expect((await run(again, ["a@x.com", "c@x.com"])).map((r) => r.status)).toEqual(["skipped", "sent"]);
+    expect(again.sendText).toHaveBeenCalledTimes(1);
+    build.mockClear();
+    expect((await run(again, ["a@x.com", "b@x.com"])).map((r) => r.status)).toEqual(["skipped", "skipped"]);
+    expect(build).not.toHaveBeenCalled();
   });
 
   it("可重试错误重试并复用同一 uuid；不可重试错误只影响该收件人且不落标记", async () => {
@@ -157,25 +118,69 @@ describe("发送流程", () => {
       .fn<LarkReportClient["sendText"]>()
       .mockRejectedValueOnce(new ApiError(503, "LARK_NETWORK_ERROR", "超时", true))
       .mockResolvedValueOnce({ messageId: "om_a1", openId: "ou_a" })
-      .mockResolvedValueOnce({ messageId: "om_a2", openId: "ou_a" })
       .mockRejectedValueOnce(new ApiError(400, "LARK_RECIPIENT_NOT_FOUND", "找不到", false));
-    const client = fakeClient({ sendText });
-    const targets = [{ email: "a@x.com", reports: [...both] }, { email: "b@x.com", reports: [...both] }];
-    const res = await sendDailyReports({ ...base, targets, client, markerDir: dir });
+    const res = await run(fakeClient({ sendText }), ["a@x.com", "b@x.com"]);
     expect(res.map((r) => r.status)).toEqual(["sent", "failed"]);
     expect(res[1]!.error).toContain("LARK_RECIPIENT_NOT_FOUND");
     expect(sendText.mock.calls[0]![0].uuid).toBe(sendText.mock.calls[1]![0].uuid);
-    expect(sendText).toHaveBeenCalledTimes(4);
-    expect(await readdir(join(dir, "2026-12-13"))).toHaveLength(1);
+    expect(sendText).toHaveBeenCalledTimes(3);
+    expect(await readdir(join(dir, endDate))).toHaveLength(1);
   });
 
   it("force 忽略标记重发，且 uuid 加盐避免被 Lark 去重", async () => {
-    const targets = [{ email: "a@x.com", reports: [...both] }];
     const first = fakeClient();
-    await sendDailyReports({ ...base, targets, client: first, markerDir: dir });
+    await run(first, ["a@x.com"]);
     const forced = fakeClient();
-    const res = await sendDailyReports({ ...base, targets, client: forced, markerDir: dir, force: true, now: () => new Date("2026-12-14T03:00:00Z") });
+    const res = await run(forced, ["a@x.com"], { force: true, now: () => new Date("2026-12-14T03:00:00Z") });
     expect(res[0]!.status).toBe("sent");
     expect(forced.sendText.mock.calls[0]![0].uuid).not.toBe(first.sendText.mock.calls[0]![0].uuid);
+  });
+
+  it("图上传失败：综述与 PDF 照常发送，文字不提图", async () => {
+    const uploadImage = vi.fn<LarkReportClient["uploadImage"]>().mockRejectedValue(new ApiError(400, "LARK_REQUEST_FAILED", "缺权限", false));
+    const client = fakeClient({ uploadImage });
+    const logs: string[] = [];
+    const res = await run(client, ["a@x.com"], { log: (m) => logs.push(m) });
+    expect(res[0]!.status).toBe("sent");
+    expect(client.sendImage).not.toHaveBeenCalled();
+    expect(client.sendFile).toHaveBeenCalledTimes(1);
+    expect(client.sendText.mock.calls[0]![0].text).toContain("详细数据见下方 PDF。");
+    expect(logs.join("\n")).toContain("上传失败，本次不发送该图");
+  });
+});
+
+describe("取数到发送", () => {
+  const D = "2026-12-22";
+  const renderPdfs = async (htmls: string[]) => htmls.map(() => new Uint8Array([1]));
+  const renderPng = vi.fn(async () => new Uint8Array([2]));
+  const dates = [...listDates({ from: "2026-11-01", to: "2026-11-22" }), ...listDates({ from: "2026-12-01", to: D })];
+  const adjustRows = dates.map((statDate) => ({ statDate, network: "Organic", app: "PlayTime", installs: 1, registers: 1, firstDeposits: 1 }));
+  const googleRows = dates.map((statDate) => ({ statDate, campaignName: "C1", installs: 0, registers: 1, firstDeposits: 1 }));
+  const query = vi.mocked(prisma.$queryRawUnsafe);
+  const run = (client: LarkReportClient) =>
+    runDailyReportDelivery({ endDate: D, recipients: ["a@x.com"], client, markerDir: dir, backoffMs: 0, renderPdfs, renderPng });
+  beforeEach(() => { query.mockReset(); });
+
+  it("两次查询即得综述、图与 PDF；截图失败时只少一张图", async () => {
+    query.mockResolvedValueOnce(adjustRows).mockResolvedValueOnce(googleRows);
+    renderPng.mockRejectedValueOnce(new Error("浏览器不可用"));
+    const client = fakeClient();
+    expect((await run(client))[0]!.status).toBe("sent");
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(client.uploadFile.mock.calls[0]![0].fileName).toBe("channel-detail-2026-12-22.pdf");
+    expect(client.uploadImage).not.toHaveBeenCalled();
+    expect(client.sendText.mock.calls[0]![0].text).toContain("昨日（12/22）较前日（12/21）");
+  });
+
+  it("缺数据：记为失败且不落标记，不发送任何消息；补数后重跑可送达", async () => {
+    query.mockResolvedValueOnce(adjustRows.slice(0, -1)).mockResolvedValueOnce(googleRows);
+    const client = fakeClient();
+    const res = await run(client);
+    expect(res[0]).toMatchObject({ status: "failed" });
+    expect(res[0]!.error).toContain("日报生成失败：Adjust 应用包日表 缺 1 天数据");
+    expect(client.sendText).not.toHaveBeenCalled();
+    query.mockResolvedValueOnce(adjustRows).mockResolvedValueOnce(googleRows);
+    expect((await run(client))[0]!.status).toBe("sent");
+    expect(client.sendImage).toHaveBeenCalledTimes(1);
   });
 });

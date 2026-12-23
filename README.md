@@ -190,6 +190,18 @@ npm run mcp            # MCP 服务（3101，对外暴露任务问答 / 深度�
 
 契约、入参/返回 payload 与联调详见 [doc/mcp-service.md](doc/mcp-service.md)。
 
+## Agent API（供 DSH 通用插件）
+
+DSH 里的 `/ask` 与投放问题的语义触发由本服务提供内容，`pt-ai-dsh-new` 的通用插件只负责加载。改下面的文件并发布本服务即可，DSH 新会话自动生效，不需要改插件。
+
+| 接口 | 作用 | 内容所在 |
+|------|------|------|
+| `GET /api/v1/agent/manifest` | 技能描述、命令、工具定义 | `lib/server/agent-api/instructions.ts`、`tools.ts` |
+| `POST /api/v1/agent/prepare` | 完整分析规则 + 数据字典 + 业务日期 | `lib/server/agent-api/instructions.ts` |
+| `POST /api/v1/agent/tools/<工具名>` | 执行取数工具，返回文本与可选结果表 | `lib/server/agent-api/tools.ts` |
+
+服务令牌鉴权（`CAUSE_AGENT_API_KEY`），数据范围固定为七张 `google_ads_daily_*` 表。接口约定见 `pt-ai-dsh-new/plugins/business-connector/README.md`。旧接口 `context` / `query` / `schema` / `operator` 供旧插件 `dsh-cause-ask` 使用，旧插件下线后可删除。
+
 ## 开发状态
 
 - **已完成**：问答三路径路由与多轮上下文压缩、深度研究算子化链路（SearchOp / ExtractOp / CompareOp）、洞察画布与实时数据绑定、数据源 / 语义层 / 算子管理、定时邮件与图片投递、80 个单元测试全绿、类型检查与 ESLint 零告警

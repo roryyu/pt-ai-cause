@@ -15,9 +15,11 @@ import {
   ADJUST_METRIC_COLUMNS,
   ADJUST_DIMENSION_COLUMNS,
   DEFAULT_UTC_OFFSET,
+  buildAppReportParams,
   buildSyncReportParams,
   buildDayChunks,
   buildDateRangeChunks,
+  mergeDayChunks,
   parseEventIds,
   runAdjustSync,
   AdjustSyncConfigError,
@@ -138,5 +140,35 @@ describe("buildDateRangeChunks（绝对区间按天分块）", () => {
   it("非法格式 / from 晚于 to 抛错", () => {
     expect(() => buildDateRangeChunks("2026/05/01", "2026-05-03")).toThrow(/YYYY-MM-DD/);
     expect(() => buildDateRangeChunks("2026-05-10", "2026-05-01")).toThrow(/晚于/);
+  });
+});
+
+// ─── 应用包日表 data.adjust_daily_app_metrics ───
+
+describe("应用包日表同步", () => {
+  it("请求 day×app×network 三维三指标；单日分块合并为 30 天区间", () => {
+    expect(buildAppReportParams("a:b", "+08:00")).toEqual({
+      dimensions: "day,app,network", metrics: "installs,register_events,firstdeposit_events", date_period: "a:b", utc_offset: "+08:00",
+    });
+    expect(mergeDayChunks(buildDayChunks(3))).toEqual(["-3d:-1d"]);
+    const merged = mergeDayChunks(buildDateRangeChunks("2026-11-01", "2026-12-22"));
+    expect(merged).toEqual(["2026-11-01:2026-11-30", "2026-12-01:2026-12-22"]);
+  });
+
+  it("appOnly：只写应用包日表，不碰 5 维主表", async () => {
+    envMock.ADJUST_API_TOKEN = "t";
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("day,app,network,installs,register_events,firstdeposit_events\n2026-12-22,IOS,Organic,10,5,3\n2026-12-22,,Organic,1,1,1\n"));
+    prismaMock.$executeRawUnsafe.mockResolvedValue(1);
+    try {
+      const res = await runAdjustSync({ days: 1, appOnly: true });
+      expect(res).toMatchObject({ ok: true, upserted: 0, appUpserted: 1 });
+      const sqls = prismaMock.$executeRawUnsafe.mock.calls.map((c) => String(c[0]));
+      expect(sqls.every((s) => s.includes("adjust_daily_app_metrics"))).toBe(true);
+      expect(prismaMock.$executeRawUnsafe.mock.calls.at(-1)!.slice(1)).toEqual(["2026-12-22", "IOS", "Organic", 10, 5, 3]);
+    } finally {
+      fetchMock.mockRestore();
+      envMock.ADJUST_API_TOKEN = undefined;
+    }
   });
 });

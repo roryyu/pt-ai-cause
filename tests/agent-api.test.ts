@@ -25,6 +25,9 @@ vi.mock("@/lib/server/connectors/datasources", () => ({
   displayEndpoint: vi.fn(() => ""),
 }));
 
+import { GET as getManifest } from "@/app/api/v1/agent/manifest/route";
+import { POST as postPrepare } from "@/app/api/v1/agent/prepare/route";
+import { POST as postTool } from "@/app/api/v1/agent/tools/[name]/route";
 import { ApiError } from "@/lib/server/api-error";
 import { requireAgentApiKey } from "@/lib/server/agent-api/auth";
 import {
@@ -227,5 +230,79 @@ describe("agentContext", () => {
     expect(context.syncedTables).not.toContain("adjust_daily_metrics");
     expect(context.businessDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(context.currentTime).toContain("(UTC+8)");
+  });
+});
+describe("DSH 通用插件接口（manifest / prepare / tools）", () => {
+  const post = (body: unknown, token = "k".repeat(64)) => new Request("http://localhost/api/v1/agent", {
+    method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+  });
+  const runTool = async (name: string, args: unknown) => {
+    const response = await postTool(post(args), { params: Promise.resolve({ name }) });
+    return { status: response.status, body: await response.json() };
+  };
+
+  it("三个接口都要求服务令牌", async () => {
+    const responses = await Promise.all([
+      getManifest(requestWith()), postPrepare(post({}, "bad")),
+      postTool(post({ sql: "SELECT 1" }, "bad"), { params: Promise.resolve({ name: "cause_sql_query" }) }),
+    ]);
+    expect(responses.map((r) => r.status)).toEqual([401, 401, 401]);
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("清单满足插件的约定：名称前缀、只读、描述长度、参数 schema", async () => {
+    const { data } = await (await getManifest(requestWith(`Bearer ${"k".repeat(64)}`))).json();
+    expect(data).toMatchObject({ protocol: 1, skill: { name: "cause-ask" }, command: { name: "ask" } });
+    expect(data.skill.description.length).toBeLessThanOrEqual(500);
+    expect(data.tools.map((t: { name: string }) => t.name)).toEqual([
+      "cause_data_catalog", "cause_inspect_schema", "cause_sql_query", "cause_run_operator",
+    ]);
+    for (const t of data.tools) {
+      expect(t).toMatchObject({ readOnly: true, inputSchema: { type: "object" } });
+      expect(t.description).not.toBe("");
+    }
+    expect(data.tools[2].inputSchema.required).toEqual(["sql"]);
+    expect(data.tools[3].inputSchema.properties.operatorId.enum).toEqual(["aggregate", "timeseries", "anomaly", "filter"]);
+  });
+
+  it("任务规则含用户原话、数据字典与展示要求；语义触发时以对话原话为准", async () => {
+    const instructions = async (body: object) => (await (await postPrepare(post(body))).json()).data.instructions as string;
+    const text = await instructions({ question: "最近七天转化" });
+    const context = await agentContext();
+    for (const part of ["用户问题（原话）：最近七天转化", "只有下面 7 张", context.tablesHint, context.businessDate, "generate_chart", "show_table"]) {
+      expect(text).toContain(part);
+    }
+    expect(text).not.toMatch(/cause_(show_table|generate_chart)/);
+    expect(await instructions({})).toContain("以触发本次分析的用户消息原话为准");
+  });
+
+  it("取数工具返回文本与结果表；60 行以上与空结果不展示表", async () => {
+    const sql = "SELECT SUM(cost) AS n FROM data.google_ads_daily_metrics";
+    const { body } = await runTool("cause_sql_query", { sql, title: "花费" });
+    expect(body.data.text).toContain("| n |");
+    expect(body.data.output).toEqual({ kind: "table", origin: "query", title: "花费", columns: ["n"], rows: [{ n: 1 }], note: "1ms" });
+    for (const count of [0, 61]) {
+      const rows = Array.from({ length: count }, (_, n) => ({ n }));
+      queryMock.mockResolvedValueOnce({ columns: ["n"], rows, rowCount: count, elapsedMs: 1, truncated: false } as never);
+      const result = await runTool("cause_sql_query", { sql });
+      expect(result.body.data.text).toContain(`${count} 行`);
+      expect(result.body.data.output).toBeUndefined();
+    }
+  });
+
+  it("护栏同样生效：范围外的表被拒绝并说明原因，不执行 SQL", async () => {
+    const { status, body } = await runTool("cause_sql_query", { sql: "SELECT 1 FROM data.adjust_daily_metrics" });
+    expect(status).toBe(200);
+    expect(body.data.text).toContain("查询被拒绝或失败");
+    expect(body.data.output).toBeUndefined();
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("参数错误 400 并指出字段，未知工具 404", async () => {
+    const invalid = await runTool("cause_sql_query", {});
+    expect(invalid.status).toBe(400);
+    expect(invalid.body.error.message).toContain("sql");
+    expect((await runTool("cause_run_operator", { operatorId: "drop", input: {} })).status).toBe(400);
+    expect((await runTool("nope", {})).status).toBe(404);
   });
 });

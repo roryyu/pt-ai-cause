@@ -22,6 +22,8 @@ const SyncAdjustSchema = z
     to: z.string().regex(ISO_DATE).optional(),
     /** 清空重建：DROP 后按最新 5 维 DDL 重建再回补（PK 变更/全量重同步用，默认 false 走幂等 upsert） */
     reset: z.boolean().optional(),
+    /** 只同步应用包日表 data.adjust_daily_app_metrics（首次上线回补用） */
+    appOnly: z.boolean().optional(),
   })
   .refine((d) => Boolean(d.from) === Boolean(d.to), {
     message: "from 与 to 必须同时提供",

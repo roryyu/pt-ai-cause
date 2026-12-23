@@ -1,5 +1,5 @@
 /**
- * PDF 每日报表通用内核（Google Ads / Adjust 两份报表共用）
+ * PDF 每日报表通用内核（Google Ads 日报使用；Adjust 见 channel-overview.ts，只复用其中的日期与配色工具）
  *
  * 统一分析维度（统计截止日 = 昨天，UTC+8）：
  *   1. 近 14 天运行中 Campaign 合计的安装 / 注册 / 首充日趋势折线图

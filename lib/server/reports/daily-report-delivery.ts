@@ -1,13 +1,12 @@
 /**
- * 每日数据报告的生成与 Lark 投递
+ * 每日投放日报的生成与 Lark 投递
  *
  * 职责边界：Decision 经 Lark 发「转化率告警」，Cause 经 Lark 发「数据分析日报」，两边各自持有 Lark 客户端与凭据。
  *
  * 投递流程（定时脚本 scripts/send-daily-reports.ts 与管理页「立即发送」共用 runDailyReportDelivery）：
- *   1. 按收件人订阅的报告（Google Ads / Adjust）只生成需要的报表：取数 → 大模型生成约 100 字综述
- *      （report-summary.ts，失败时规则兜底）→ 综述拼入 HTML → PDF
- *   2. 每个收件人（邮箱私聊，或 oc_ 开头的群 ID 发到群里），按订阅的报告逐份发送：该报告的综述文字 + 该报告 PDF
- *      （Google Ads 一条综述 + PDF，Adjust 一条综述 + PDF；综述与 PDF 第 1 页「报告综述」一致）
+ *   1. 当日都已送达则不取数；否则由 channel-overview.ts 一次取数，得到综述文字、总体情况图与详细数据 PDF
+ *   2. 每个收件人（邮箱私聊，或 oc_ 开头的群 ID 发到群里）依次收到：综述 → 总体情况图 → 详细数据 PDF
+ *      图片截图或上传失败时只跳过图片；日报生成失败（如缺数据）时全部待发收件人记为失败，补数后重跑即可
  *   3. 成功后在 .deliveries/lark-reports/<日期>/ 落标记文件，同日重跑跳过已送达的收件人（force 强制重发）
  * 去重：每条消息的 uuid 由「日期 + 收件人 + 消息类型」确定性生成，失败重试复用同一 uuid，
  * Lark 在 1 小时窗口内不会重复投递；跨天/重跑的去重靠标记文件。
@@ -18,74 +17,44 @@ import { join } from "node:path";
 import { z } from "zod";
 import { ApiError } from "@/lib/server/api-error";
 import { isChatId, type createLarkClient } from "@/lib/server/integrations/lark";
-import { ADJUST_LAYOUT, loadAdjustDailyReport, renderAdjustDailyReportHtml } from "./adjust-daily-report";
-import type { DailyReport } from "./daily-report-core";
-import { GOOGLE_ADS_LAYOUT, loadGoogleAdsDailyReport, renderGoogleAdsDailyReportHtml } from "./google-ads-daily-report";
-import { summarizeReport, type ReportSummary } from "./report-summary";
+import { renderChannelDetailHtml } from "./channel-detail-report";
+import { loadChannelOverview, overviewSummaryText, renderChannelOverviewHtml } from "./channel-overview";
 
 /** 标记文件根目录（服务器上 .deliveries 为持久化 bind mount） */
 export const DEFAULT_MARKER_DIR = join(process.cwd(), ".deliveries", "lark-reports");
 
-/** 报告标题（PDF、综述输入与 Lark 文字消息共用） */
-const REPORT_TITLES: Record<ReportKind, string> = { google: "Google Ads 投放日报", adjust: "Adjust 投放日报" };
+export type LarkReportClient = Pick<ReturnType<typeof createLarkClient>, "sendText" | "uploadFile" | "sendFile" | "uploadImage" | "sendImage">;
 
-/** 报告种类（发送顺序即此顺序） */
-export const REPORT_KINDS = ["google", "adjust"] as const;
-export type ReportKind = (typeof REPORT_KINDS)[number];
-export const REPORT_LABELS: Record<ReportKind, string> = { google: "Google Ads", adjust: "Adjust" };
-
-export type LarkReportClient = Pick<ReturnType<typeof createLarkClient>, "sendText" | "uploadFile" | "sendFile">;
-
-/** 投递目标：收件人邮箱 + 订阅的报告 */
-export interface DeliveryTarget {
-  email: string;
-  reports: ReportKind[];
+/** 待发送的日报：综述文字、详细数据 PDF 与总体情况图（截图失败时缺省） */
+export interface DailyReport {
+  endDate: string;
+  summary: string;
+  pdf: { fileName: string; data: Uint8Array };
+  image?: { fileName: string; data: Uint8Array };
 }
 
-/** 一份已生成的报表 */
-export interface BuiltReport {
-  kind: ReportKind;
-  report: DailyReport;
-  html: string;
-  fileName: string;
-  /** 报告综述（大模型生成或规则兜底；Lark 文字消息正文，与 PDF 第 1 页一致） */
-  summary: ReportSummary;
+export interface RenderOptions {
+  log?: (msg: string) => void;
+  /** PDF 打印与 PNG 截图实现（默认 pdf.ts 的无头浏览器），测试可注入 */
+  renderPdfs?: (htmls: string[]) => Promise<Uint8Array[]>;
+  renderPng?: (html: string, selector: string) => Promise<Uint8Array>;
 }
 
-/** 一份待发送的报表（含 PDF 字节） */
-export interface ReportWithPdf extends BuiltReport {
-  pdf: Uint8Array;
-}
-
-/** 综述来源日志：AI 生成或规则兜底（附原因） */
-export function summaryLog(b: Pick<BuiltReport, "kind" | "summary">): string {
-  return b.summary.source === "ai"
-    ? `${REPORT_LABELS[b.kind]} 综述：大模型生成`
-    : `${REPORT_LABELS[b.kind]} 综述：规则兜底（${b.summary.reason ?? "未知原因"}）`;
-}
-
-/** 取数、生成综述并渲染指定的报表（缺省两份），按 REPORT_KINDS 顺序返回；两份报告并行生成 */
-export async function buildDailyReports(
-  endDate: string,
-  kinds: readonly ReportKind[] = REPORT_KINDS,
-  summarize: typeof summarizeReport = summarizeReport,
-): Promise<BuiltReport[]> {
-  const jobs: Array<Promise<BuiltReport>> = [];
-  if (kinds.includes("google")) {
-    jobs.push((async () => {
-      const report = await loadGoogleAdsDailyReport(endDate);
-      const summary = await summarize(REPORT_TITLES.google, report, GOOGLE_ADS_LAYOUT);
-      return { kind: "google", report, summary, html: renderGoogleAdsDailyReportHtml(report, summary.text), fileName: `google-ads-daily-${endDate}.pdf` };
-    })());
+/** 一次取数并生成日报；缺数据或 PDF 打印失败时抛错，截图失败只记日志 */
+export async function buildDailyReport(endDate: string, opts: RenderOptions = {}): Promise<DailyReport> {
+  const o = await loadChannelOverview(endDate);
+  // 图和 PDF 都不带文字说明，未匹配来源只记日志，便于补充渠道规则
+  if (o.pending.names.length) opts.log?.(`⚠️ 未匹配来源 ${o.pending.names.length} 个未计入日报：${o.pending.names.join("、")}`);
+  const renderPdfs = opts.renderPdfs ?? (await import("./pdf")).renderPdfs;
+  const renderPng = opts.renderPng ?? (await import("./pdf")).renderPng;
+  const [pdf] = await renderPdfs([renderChannelDetailHtml(o)]);
+  let image: DailyReport["image"];
+  try {
+    image = { fileName: `channel-overview-${endDate}.png`, data: await renderPng(renderChannelOverviewHtml(o), "#overview") };
+  } catch (e) {
+    opts.log?.(`⚠️ 总体情况图截图失败，本次不发送该图：${errorText(e)}`);
   }
-  if (kinds.includes("adjust")) {
-    jobs.push((async () => {
-      const report = await loadAdjustDailyReport(endDate);
-      const summary = await summarize(REPORT_TITLES.adjust, report, ADJUST_LAYOUT);
-      return { kind: "adjust", report, summary, html: renderAdjustDailyReportHtml(report, summary.text), fileName: `adjust-daily-${endDate}.pdf` };
-    })());
-  }
-  return Promise.all(jobs);
+  return { endDate, summary: overviewSummaryText(o), pdf: { fileName: `channel-detail-${endDate}.pdf`, data: pdf! }, image };
 }
 
 /** 规范化收件人：Lark 群 ID（oc_ 开头）原样保留；邮箱去空白、转小写并校验。非法时抛 400 */
@@ -113,38 +82,23 @@ export function reportUuid(...parts: string[]): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
 }
 
-const SCOPE_TEXT: Record<ReportKind, (r: DailyReport) => string> = {
-  google: (r) => `${r.campaignCount} 个运行中 Campaign`,
-  adjust: (r) => `${r.campaignCount} 个渠道（已排除 Google 渠道）`,
-};
-
-/** 单份报告的 Lark 文字消息：标题 + 统计周期 + 报告综述（紧接着发送该报告 PDF） */
-export function buildReportText(b: Pick<BuiltReport, "kind" | "report" | "summary">): string {
-  const { current, previous } = b.report.windows;
-  return [
-    `【${REPORT_TITLES[b.kind]}】数据截至 ${b.report.endDate}`,
-    `统计周期：${current.from} ~ ${current.to}（近 14 天），对比 ${previous.from} ~ ${previous.to}；范围：${SCOPE_TEXT[b.kind](b.report)}`,
-    "",
-    "报告综述：",
-    b.summary.text,
-    "",
-    "详见下方 PDF 报告。",
-  ].join("\n");
+/** Lark 文字消息：标题 + 综述 + 结尾提示（紧接着发送总体情况图与 PDF） */
+export function buildReportText(r: Pick<DailyReport, "endDate" | "summary">, withImage: boolean): string {
+  const footer = withImage ? "渠道总体情况见下图，详细数据见 PDF。" : "详细数据见下方 PDF。";
+  return [`【投放日报】数据截至 ${r.endDate}`, "", r.summary, "", footer].join("\n");
 }
 
 export interface RecipientResult {
   email: string;
   status: "sent" | "skipped" | "failed";
-  reports: ReportKind[];
   messageIds?: string[];
   error?: string;
 }
 
-export interface SendOptions {
+export interface RunDeliveryOptions extends RenderOptions {
   endDate: string;
-  targets: DeliveryTarget[];
-  /** 已生成的报表（须覆盖 targets 订阅的全部种类） */
-  reports: ReportWithPdf[];
+  /** 收件人：邮箱或 Lark 群 ID */
+  recipients: string[];
   client: LarkReportClient;
   markerDir?: string;
   /** 忽略标记文件强制重发（uuid 加盐，避免被 Lark 1 小时去重吞掉） */
@@ -153,8 +107,9 @@ export interface SendOptions {
   maxAttempts?: number;
   /** 重试等待（毫秒），测试时可置 0 */
   backoffMs?: number;
-  log?: (msg: string) => void;
   now?: () => Date;
+  /** 日报生成实现（默认 buildDailyReport），测试可注入 */
+  build?: (endDate: string, opts: RenderOptions) => Promise<DailyReport>;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -170,18 +125,15 @@ async function alreadySent(path: string): Promise<boolean> {
   }
 }
 
-/** 订阅种类按 REPORT_KINDS 顺序去重 */
-const orderedKinds = (kinds: readonly ReportKind[]) => REPORT_KINDS.filter((k) => kinds.includes(k));
-
-/** 向全部收件人按订阅逐份发送「综述文字 + PDF」；单个收件人失败不影响其他人 */
-export async function sendDailyReports(opts: SendOptions): Promise<RecipientResult[]> {
+/** 生成日报并逐个发送「综述 → 总体情况图 → PDF」；单个收件人失败不影响其他人，结果按传入顺序返回 */
+export async function runDailyReportDelivery(opts: RunDeliveryOptions): Promise<RecipientResult[]> {
+  const { endDate, client } = opts;
   const dir = opts.markerDir ?? DEFAULT_MARKER_DIR;
   const log = opts.log ?? (() => {});
   const maxAttempts = opts.maxAttempts ?? 3;
   const backoff = opts.backoffMs ?? 5_000;
   const now = opts.now ?? (() => new Date());
   const salt = opts.force ? `force:${now().toISOString()}` : "";
-  const byKind = new Map(opts.reports.map((r) => [r.kind, r]));
 
   /** 可重试错误按指数退避重试，重试复用同一 uuid */
   async function withRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
@@ -197,71 +149,57 @@ export async function sendDailyReports(opts: SendOptions): Promise<RecipientResu
     }
   }
 
-  const results: RecipientResult[] = [];
-  const pending: DeliveryTarget[] = [];
-  for (const t of opts.targets) {
-    const reports = orderedKinds(t.reports);
-    if (!reports.length) {
-      results.push({ email: t.email, status: "skipped", reports, error: "未订阅任何报告" });
-    } else if (!opts.force && (await alreadySent(markerPath(dir, opts.endDate, t.email)))) {
-      log(`→ ${t.email}：${opts.endDate} 已发送过，跳过（force 可重发）`);
-      results.push({ email: t.email, status: "skipped", reports });
-    } else pending.push({ email: t.email, reports });
+  const results = new Map<string, RecipientResult>();
+  const inOrder = () => opts.recipients.map((email) => results.get(email)!);
+  const pending: string[] = [];
+  for (const email of opts.recipients) {
+    if (!opts.force && (await alreadySent(markerPath(dir, endDate, email)))) {
+      log(`→ ${email}：${endDate} 已发送过，跳过（force 可重发）`);
+      results.set(email, { email, status: "skipped" });
+    } else pending.push(email);
   }
-  // 按传入收件人顺序返回（跳过的先入列，这里还原顺序便于调用方逐行对应）
-  const order = new Map(opts.targets.map((t, i) => [t.email, i]));
-  const inTargetOrder = () => results.sort((a, b) => order.get(a.email)! - order.get(b.email)!);
-  if (!pending.length) return inTargetOrder();
+  if (!pending.length) return inOrder();
 
-  // 只上传待发收件人需要的文件，每份只传一次，file_key 发给所有收件人
-  const fileKeys = new Map<ReportKind, string>();
-  for (const kind of orderedKinds(pending.flatMap((t) => t.reports))) {
-    const r = byKind.get(kind);
-    if (!r) throw new Error(`缺少 ${REPORT_LABELS[kind]} 报表`);
-    fileKeys.set(kind, await withRetry(`上传 ${r.fileName}`, () => opts.client.uploadFile({ fileName: r.fileName, fileType: "pdf", data: r.pdf })));
+  let report: DailyReport;
+  try {
+    report = await (opts.build ?? buildDailyReport)(endDate, opts);
+  } catch (e) {
+    const error = `日报生成失败：${errorText(e)}`;
+    log(`❌ ${error}`);
+    for (const email of pending) results.set(email, { email, status: "failed", error });
+    return inOrder();
   }
 
-  for (const t of pending) {
+  // 文件与图片各上传一次，key 发给所有收件人；图片上传失败不拖累综述与 PDF
+  const { pdf, image } = report;
+  const fileKey = await withRetry(`上传 ${pdf.fileName}`, () => client.uploadFile({ fileName: pdf.fileName, fileType: "pdf", data: pdf.data }));
+  let imageKey: string | undefined;
+  if (image) {
     try {
-      const ids: string[] = [];
-      // 逐份发送：该报告综述文字 → 该报告 PDF，Lark 会话里两份报告各自成组
-      for (const kind of t.reports) {
-        const r = byKind.get(kind)!;
-        const text = buildReportText(r);
-        const sentText = await withRetry(`${t.email} ${REPORT_LABELS[kind]} 综述`, () =>
-          opts.client.sendText({ email: t.email, text, uuid: reportUuid("cause-daily-report", opts.endDate, t.email, `text:${kind}`, salt) }));
-        ids.push(sentText.messageId);
-        const sent = await withRetry(`${t.email} ${r.fileName}`, () =>
-          opts.client.sendFile({ email: t.email, fileKey: fileKeys.get(kind)!, uuid: reportUuid("cause-daily-report", opts.endDate, t.email, kind, salt) }));
-        ids.push(sent.messageId);
-      }
-      await mkdir(join(dir, opts.endDate), { recursive: true });
-      await writeFile(
-        markerPath(dir, opts.endDate, t.email),
-        JSON.stringify({ status: "sent", email: t.email, endDate: opts.endDate, reports: t.reports, sentAt: now().toISOString(), messageIds: ids }, null, 2),
-      );
-      log(`✅ ${t.email}：已发送 ${t.reports.map((k) => `${REPORT_LABELS[k]} 综述 + PDF`).join("，")}`);
-      results.push({ email: t.email, status: "sent", reports: t.reports, messageIds: ids });
+      imageKey = await withRetry(`上传 ${image.fileName}`, () => client.uploadImage(image));
     } catch (e) {
-      log(`❌ ${t.email}：发送失败（${errorText(e)}）`);
-      results.push({ email: t.email, status: "failed", reports: t.reports, error: errorText(e) });
+      log(`⚠️ ${image.fileName} 上传失败，本次不发送该图：${errorText(e)}`);
     }
   }
-  return inTargetOrder();
-}
+  const text = buildReportText(report, imageKey !== undefined);
 
-export interface RunDeliveryOptions extends Omit<SendOptions, "reports"> {
-  /** PDF 打印实现（默认 pdf.ts 的无头浏览器），测试可注入 */
-  renderPdfs?: (htmls: string[]) => Promise<Uint8Array[]>;
-}
-
-/** 一站式投递：按订阅生成所需报表 → 打印 PDF → 发送（定时脚本与「立即发送」共用） */
-export async function runDailyReportDelivery(opts: RunDeliveryOptions): Promise<RecipientResult[]> {
-  const kinds = orderedKinds(opts.targets.flatMap((t) => t.reports));
-  if (!kinds.length) return sendDailyReports({ ...opts, reports: [] });
-  const built = await buildDailyReports(opts.endDate, kinds);
-  for (const b of built) opts.log?.(summaryLog(b));
-  const render = opts.renderPdfs ?? (await import("./pdf")).renderPdfs;
-  const pdfs = await render(built.map((b) => b.html));
-  return sendDailyReports({ ...opts, reports: built.map((b, i) => ({ ...b, pdf: pdfs[i]! })) });
+  for (const email of pending) {
+    const uuid = (type: string) => reportUuid("cause-daily-report", endDate, email, type, salt);
+    try {
+      const messageIds = [(await withRetry(`${email} 综述`, () => client.sendText({ email, text, uuid: uuid("text") }))).messageId];
+      if (imageKey) {
+        const key = imageKey;
+        messageIds.push((await withRetry(`${email} 总体情况图`, () => client.sendImage({ email, imageKey: key, uuid: uuid("image") }))).messageId);
+      }
+      messageIds.push((await withRetry(`${email} PDF`, () => client.sendFile({ email, fileKey, uuid: uuid("pdf") }))).messageId);
+      await mkdir(join(dir, endDate), { recursive: true });
+      await writeFile(markerPath(dir, endDate, email), JSON.stringify({ status: "sent", email, endDate, sentAt: now().toISOString(), messageIds }, null, 2));
+      log(`✅ ${email}：已发送综述${imageKey ? " + 总体情况图" : ""} + PDF`);
+      results.set(email, { email, status: "sent", messageIds });
+    } catch (e) {
+      log(`❌ ${email}：发送失败（${errorText(e)}）`);
+      results.set(email, { email, status: "failed", error: errorText(e) });
+    }
+  }
+  return inOrder();
 }

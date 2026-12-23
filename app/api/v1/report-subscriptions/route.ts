@@ -4,20 +4,16 @@ import { env } from "@/lib/env";
 import { ApiError, handleApiError, ok, readJson, requireActor } from "@/lib/server/api-runtime";
 import { newId } from "@/lib/server/ids";
 import { normalizeRecipient } from "@/lib/server/reports/daily-report-delivery";
-import { SUBSCRIPTION_SELECT } from "@/lib/server/reports/report-subscriptions";
+import { SUBSCRIPTION_SELECT, presentSubscription } from "@/lib/server/reports/report-subscriptions";
 
 export const runtime = "nodejs";
 
-/** 新增订阅：企业邮箱 + 订阅的报告（至少一份） */
-const CreateSubscriptionSchema = z
-  .object({
-    email: z.string().min(1, "邮箱或群 ID 不能为空").max(254),
-    name: z.string().trim().max(100).default(""),
-    googleReport: z.boolean().default(true),
-    adjustReport: z.boolean().default(true),
-    enabled: z.boolean().default(true),
-  })
-  .refine((d) => d.googleReport || d.adjustReport, { message: "至少选择一份报告", path: ["googleReport"] });
+/** 新增订阅：企业邮箱或 Lark 群 ID */
+const CreateSubscriptionSchema = z.object({
+  email: z.string().min(1, "邮箱或群 ID 不能为空").max(254),
+  name: z.string().trim().max(100).default(""),
+  enabled: z.boolean().default(true),
+});
 
 /**
  * GET /api/v1/report-subscriptions — 每日数据报告订阅列表
@@ -28,7 +24,7 @@ export async function GET(request: Request) {
     await requireActor(request);
     const subscriptions = await prisma.reportSubscription.findMany({ orderBy: { createdAt: "asc" }, select: SUBSCRIPTION_SELECT });
     return ok({
-      subscriptions,
+      subscriptions: subscriptions.map(presentSubscription),
       larkConfigured: Boolean(env.LARK_APP_ID && env.LARK_APP_SECRET),
       scheduleEnabled: env.LARK_REPORT_ENABLED,
     });
@@ -54,8 +50,6 @@ export async function POST(request: Request) {
         id: newId("report_sub"),
         email,
         name: input.name,
-        googleReport: input.googleReport,
-        adjustReport: input.adjustReport,
         enabled: input.enabled,
         createdBy: actor.id,
       },

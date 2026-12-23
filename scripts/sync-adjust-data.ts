@@ -9,6 +9,7 @@
  *   --days N       回补近 N 天（默认 3：昨日 + 回补 2 天，Adjust 数据 T+1）
  *   --from / --to  回补绝对日期区间（含端点，YYYY-MM-DD），补任意历史中段（如已同步到 5/31 再补 5/1~5/30）；同时提供时优先于 --days
  *   --reset        清空重建：DROP 后按最新 5 维 DDL 重建再全量回补（PK 变更/首次重同步用）
+ *   --app-only     只同步应用包日表 data.adjust_daily_app_metrics（渠道总体情况表用；首次上线回补）
  * 幂等：重复执行为 upsert / 先删后插，可安全重跑。
  */
 export {}; // 标记为模块（顶层 await 需要）
@@ -25,14 +26,15 @@ const from = fromIdx >= 0 ? process.argv[fromIdx + 1] : undefined;
 const to = toIdx >= 0 ? process.argv[toIdx + 1] : undefined;
 // --reset 解析（清空重建：DROP 后按最新 5 维 DDL 重建再全量回补）
 const reset = process.argv.includes("--reset");
+const appOnly = process.argv.includes("--app-only");
 
 // 动态导入：确保 .env 先于 env 校验加载（静态 import 会提升先于 loadEnvFile 执行）
 const { runAdjustSync } = await import("../lib/server/integrations/adjust-sync");
 
-runAdjustSync({ days, from, to, reset, onLog: console.log })
+runAdjustSync({ days, from, to, reset, appOnly, onLog: console.log })
   .then((result) => {
     if (result.skipped) console.log(`（本次跳过：${result.skipped}）`);
-    process.exit(0);
+    process.exit(appOnly && !result.ok ? 1 : 0);
   })
   .catch((err) => {
     console.error("Adjust 数据同步失败:", err instanceof Error ? err.message : err);

@@ -1,19 +1,18 @@
 /**
  * 每日数据报告订阅（cause.report_subscriptions）与按订阅投递
  *
- * 管理页维护「企业邮箱 + 订阅的报告」；定时脚本发送全部启用的订阅，
- * 管理页「立即发送」可指定订阅（含未启用的），发送结果回写最近一次状态。
+ * 管理页维护收件人（企业邮箱或 Lark 群 ID）；定时脚本发送全部启用的订阅，
+ * 管理页「立即发送」可指定订阅（含未启用的），先受理再后台发送；两者的结果都回写最近一次状态。
  */
 import { prisma } from "@/lib/db";
 import { env } from "@/lib/env";
 import { ApiError } from "@/lib/server/api-error";
 import { createLarkClient } from "@/lib/server/integrations/lark";
 import {
+  errorText,
   runDailyReportDelivery,
-  type DeliveryTarget,
   type LarkReportClient,
   type RecipientResult,
-  type ReportKind,
 } from "./daily-report-delivery";
 
 /** 订阅列表出口字段（不含内部字段） */
@@ -21,8 +20,6 @@ export const SUBSCRIPTION_SELECT = {
   id: true,
   email: true,
   name: true,
-  googleReport: true,
-  adjustReport: true,
   enabled: true,
   lastSentAt: true,
   lastStatus: true,
@@ -30,21 +27,6 @@ export const SUBSCRIPTION_SELECT = {
   createdAt: true,
   updatedAt: true,
 } as const;
-
-export interface SubscriptionRow {
-  id: string;
-  email: string;
-  googleReport: boolean;
-  adjustReport: boolean;
-}
-
-/** 订阅 → 投递目标（未勾选任何报告的订阅 reports 为空，发送时记为跳过） */
-export function toTarget(s: SubscriptionRow): DeliveryTarget {
-  const reports: ReportKind[] = [];
-  if (s.googleReport) reports.push("google");
-  if (s.adjustReport) reports.push("adjust");
-  return { email: s.email, reports };
-}
 
 /** 按 env 凭据创建 Lark 客户端；未配置时抛 503（管理页据此提示） */
 export function larkClientFromEnv(): LarkReportClient {
@@ -68,20 +50,27 @@ export interface SubscriptionDeliveryResult extends RecipientResult {
   id: string;
 }
 
-/** 按订阅发送日报并回写最近一次发送结果 */
-export async function deliverToSubscriptions(opts: DeliverOptions): Promise<SubscriptionDeliveryResult[]> {
-  const subs = await prisma.reportSubscription.findMany({
-    where: opts.ids ? { id: { in: opts.ids } } : { enabled: true },
-    orderBy: { createdAt: "asc" },
-    select: { id: true, email: true, googleReport: true, adjustReport: true },
-  });
-  if (opts.ids && subs.length !== new Set(opts.ids).size) throw new ApiError(404, "REPORT_SUBSCRIPTION_NOT_FOUND", "部分订阅不存在或已删除");
-  if (!subs.length) return [];
+interface Target {
+  id: string;
+  email: string;
+}
 
-  const client = opts.client ?? larkClientFromEnv();
+/** 取待发送的订阅：指定 ids，或全部启用的订阅 */
+async function findTargets(ids?: string[]): Promise<Target[]> {
+  const subs = await prisma.reportSubscription.findMany({
+    where: ids ? { id: { in: ids } } : { enabled: true },
+    orderBy: { createdAt: "asc" },
+    select: { id: true, email: true },
+  });
+  if (ids && subs.length !== new Set(ids).size) throw new ApiError(404, "REPORT_SUBSCRIPTION_NOT_FOUND", "部分订阅不存在或已删除");
+  return subs;
+}
+
+/** 发送并回写最近一次结果 */
+async function deliverAndRecord(subs: Target[], client: LarkReportClient, opts: Omit<DeliverOptions, "ids" | "client">): Promise<SubscriptionDeliveryResult[]> {
   const results = await runDailyReportDelivery({
     endDate: opts.endDate,
-    targets: subs.map(toTarget),
+    recipients: subs.map((s) => s.email),
     client,
     force: opts.force,
     log: opts.log,
@@ -104,4 +93,55 @@ export async function deliverToSubscriptions(opts: DeliverOptions): Promise<Subs
     ),
   );
   return out;
+}
+
+/** 按订阅发送日报并回写最近一次发送结果（定时脚本：等待全部发完） */
+export async function deliverToSubscriptions(opts: DeliverOptions): Promise<SubscriptionDeliveryResult[]> {
+  const subs = await findTargets(opts.ids);
+  if (!subs.length) return [];
+  return deliverAndRecord(subs, opts.client ?? larkClientFromEnv(), opts);
+}
+
+/** 「发送中」超过此时长视为中断（如发送途中服务重启），允许重新发送 */
+const SENDING_STALE_MS = 10 * 60_000;
+
+/** 列表出口：中断的「发送中」显示为失败，避免一直卡住 */
+export function presentSubscription<T extends { lastStatus?: string | null; lastError?: string | null; updatedAt?: Date }>(s: T): T {
+  if (s.lastStatus !== "sending" || !s.updatedAt || Date.now() - s.updatedAt.getTime() < SENDING_STALE_MS) return s;
+  return { ...s, lastStatus: "failed", lastError: "发送中断，可能未送达，请确认后重新发送" };
+}
+
+/**
+ * 受理「立即发送」：校验后把订阅标为「发送中」并立即返回，由调用方在响应后执行 run。
+ * 标记是条件更新，正在发送的订阅不会被重复受理；全部都在发送时返回 409。
+ */
+export async function startManualDelivery(endDate: string, ids?: string[]): Promise<{ ids: string[]; run: () => Promise<void> }> {
+  const subs = await findTargets(ids);
+  if (!subs.length) return { ids: [], run: async () => {} };
+  const client = larkClientFromEnv();
+  const claimed = await prisma.reportSubscription.updateManyAndReturn({
+    where: {
+      id: { in: subs.map((s) => s.id) },
+      OR: [{ lastStatus: null }, { lastStatus: { not: "sending" } }, { updatedAt: { lt: new Date(Date.now() - SENDING_STALE_MS) } }],
+    },
+    data: { lastStatus: "sending", lastError: null },
+    select: { id: true, email: true },
+  });
+  if (!claimed.length) throw new ApiError(409, "REPORT_SENDING", "正在发送中，请勿重复点击");
+  const claimedIds = claimed.map((s) => s.id);
+  return {
+    ids: claimedIds,
+    run: async () => {
+      try {
+        await deliverAndRecord(claimed, client, { endDate, force: true, log: (m) => console.log(`[daily-report] ${m}`) });
+      } catch (e) {
+        // 响应已返回，异常只能写回状态供页面展示
+        console.error("[daily-report] 立即发送失败", e);
+        await prisma.reportSubscription.updateMany({
+          where: { id: { in: claimedIds }, lastStatus: "sending" },
+          data: { lastStatus: "failed", lastError: errorText(e) },
+        });
+      }
+    },
+  };
 }

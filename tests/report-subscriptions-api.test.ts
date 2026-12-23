@@ -1,6 +1,6 @@
 /**
- * 报告订阅管理接口单测：列表（含 Lark 配置状态）、绑定（邮箱规范化 / 重复 409 / 至少一份报告）、
- * 修改（合并后至少一份报告、改邮箱查重）、解绑，以及「立即发送」（强制重发、按订阅生成、回写最近状态、未配置凭据 503）。
+ * 报告订阅管理接口单测：列表（含 Lark 配置状态）、绑定（邮箱规范化 / 重复 409）、
+ * 修改（改邮箱查重）、解绑，以及「立即发送」（先受理后台发送、防重复、回写最近状态、未配置凭据 503）。
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
       findUnique: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
+      updateManyAndReturn: vi.fn(),
       deleteMany: vi.fn(),
     },
     $queryRawUnsafe: vi.fn(),
@@ -22,7 +24,10 @@ const mocks = vi.hoisted(() => ({
     LARK_REPORT_ENABLED: false,
   },
   run: vi.fn(),
+  after: vi.fn<(task: () => Promise<void>) => void>(),
 }));
+// after 只在 Next 请求上下文中可用：测试里收集回调，手动执行
+vi.mock("next/server", async (importOriginal) => ({ ...(await importOriginal<typeof import("next/server")>()), after: mocks.after }));
 vi.mock("@/lib/db", () => ({ prisma: mocks.prisma, Prisma: {} }));
 vi.mock("@/lib/env", () => ({ env: mocks.env }));
 vi.mock("@/lib/server/auth/session", () => ({
@@ -63,25 +68,24 @@ describe("列表与绑定", () => {
   it("绑定：邮箱转小写入库，记录创建人", async () => {
     db.findUnique.mockResolvedValueOnce(null);
     db.create.mockImplementationOnce(async ({ data }) => data);
-    const res = await POST(req({ email: " CEO@Corp.com ", name: "CEO", googleReport: true, adjustReport: false }));
+    const res = await POST(req({ email: " CEO@Corp.com ", name: "CEO" }));
     expect(res.status).toBe(201);
     const data = db.create.mock.calls[0]![0].data;
-    expect(data).toMatchObject({ email: "ceo@corp.com", name: "CEO", googleReport: true, adjustReport: false, enabled: true, createdBy: "user_test" });
+    expect(data).toMatchObject({ email: "ceo@corp.com", name: "CEO", enabled: true, createdBy: "user_test" });
     expect(data.id).toMatch(/^report_sub_/);
   });
 
   it("绑定 Lark 群会话 ID：原样入库（不转小写）", async () => {
     db.findUnique.mockResolvedValueOnce(null);
     db.create.mockImplementationOnce(async ({ data }) => data);
-    const res = await POST(req({ email: " oc_4b1A7b75bd1979292d679ff71bc30741 ", name: "投放群", googleReport: true, adjustReport: true }));
+    const res = await POST(req({ email: " oc_4b1A7b75bd1979292d679ff71bc30741 ", name: "投放群" }));
     expect(res.status).toBe(201);
     expect(db.create.mock.calls[0]![0].data).toMatchObject({ email: "oc_4b1A7b75bd1979292d679ff71bc30741", name: "投放群" });
   });
 
-  it("重复邮箱 409；两份报告都不选 400；非法邮箱 400", async () => {
+  it("重复邮箱 409；非法邮箱 400", async () => {
     db.findUnique.mockResolvedValueOnce({ id: "s1" });
     expect((await POST(req({ email: "ceo@corp.com" }))).status).toBe(409);
-    expect((await POST(req({ email: "ceo@corp.com", googleReport: false, adjustReport: false }))).status).toBe(400);
     expect((await POST(req({ email: "not-email" }))).status).toBe(400);
     expect((await POST(req({ email: "oc_" }))).status).toBe(400);
     expect(db.create).not.toHaveBeenCalled();
@@ -89,22 +93,15 @@ describe("列表与绑定", () => {
 });
 
 describe("修改与解绑", () => {
-  it("取消唯一订阅的报告被拒绝", async () => {
-    db.findUnique.mockResolvedValueOnce({ email: "a@x.com", googleReport: true, adjustReport: false });
-    const res = await PATCH(req({ googleReport: false }, "PATCH"), params("s1"));
-    expect(res.status).toBe(400);
-    expect(db.update).not.toHaveBeenCalled();
-  });
-
   it("改邮箱时查重并规范化；正常修改落库", async () => {
-    db.findUnique.mockResolvedValueOnce({ email: "a@x.com", googleReport: true, adjustReport: true }).mockResolvedValueOnce({ id: "s2" });
+    db.findUnique.mockResolvedValueOnce({ email: "a@x.com" }).mockResolvedValueOnce({ id: "s2" });
     expect((await PATCH(req({ email: "B@x.com" }, "PATCH"), params("s1"))).status).toBe(409);
 
-    db.findUnique.mockResolvedValueOnce({ email: "a@x.com", googleReport: true, adjustReport: true });
+    db.findUnique.mockResolvedValueOnce({ email: "a@x.com" });
     db.update.mockResolvedValueOnce({ id: "s1", enabled: false });
-    const res = await PATCH(req({ enabled: false, adjustReport: false }, "PATCH"), params("s1"));
+    const res = await PATCH(req({ enabled: false }, "PATCH"), params("s1"));
     expect(res.status).toBe(200);
-    expect(db.update.mock.calls[0]![0]).toMatchObject({ where: { id: "s1" }, data: { enabled: false, adjustReport: false } });
+    expect(db.update.mock.calls[0]![0]).toMatchObject({ where: { id: "s1" }, data: { enabled: false } });
   });
 
   it("不存在的订阅修改/解绑返回 404", async () => {
@@ -119,38 +116,78 @@ describe("修改与解绑", () => {
 
 describe("立即发送", () => {
   const subs = [
-    { id: "s1", email: "ceo@corp.com", googleReport: true, adjustReport: true },
-    { id: "s2", email: "cfo@corp.com", googleReport: false, adjustReport: true },
+    { id: "s1", email: "ceo@corp.com" },
+    { id: "s2", email: "cfo@corp.com" },
   ];
 
-  it("指定订阅强制重发，按订阅组装目标并回写最近状态", async () => {
+  it("受理后立即返回 202 并标记发送中，响应后才发送并回写结果", async () => {
     db.findMany.mockResolvedValueOnce(subs);
+    db.updateManyAndReturn.mockResolvedValueOnce(subs);
     mocks.run.mockResolvedValueOnce([
-      { email: "ceo@corp.com", status: "sent", reports: ["google", "adjust"], messageIds: ["om_1"] },
-      { email: "cfo@corp.com", status: "failed", reports: ["adjust"], error: "LARK_RECIPIENT_NOT_FOUND: 找不到" },
+      { email: "ceo@corp.com", status: "sent", messageIds: ["om_1"] },
+      { email: "cfo@corp.com", status: "failed", error: "LARK_RECIPIENT_NOT_FOUND: 找不到" },
     ]);
     const res = await SEND(req({ ids: ["s1", "s2"], date: "2026-12-13" }));
-    const json = await res.json();
-    expect(res.status).toBe(200);
-    expect(json.data.endDate).toBe("2026-12-13");
-    expect(json.data.results.map((r: { id: string; status: string }) => [r.id, r.status])).toEqual([["s1", "sent"], ["s2", "failed"]]);
+    expect(res.status).toBe(202);
+    expect((await res.json()).data).toEqual({ endDate: "2026-12-13", ids: ["s1", "s2"] });
     expect(db.findMany.mock.calls[0]![0].where).toEqual({ id: { in: ["s1", "s2"] } });
+    expect(db.updateManyAndReturn.mock.calls[0]![0].data).toEqual({ lastStatus: "sending", lastError: null });
+    expect(mocks.run).not.toHaveBeenCalled();
+
+    await mocks.after.mock.calls[0]![0]();
     const opts = mocks.run.mock.calls[0]![0];
-    expect(opts).toMatchObject({ endDate: "2026-12-13", force: true });
-    expect(opts.targets).toEqual([{ email: "ceo@corp.com", reports: ["google", "adjust"] }, { email: "cfo@corp.com", reports: ["adjust"] }]);
-    expect(db.update).toHaveBeenCalledTimes(2);
+    expect(opts).toMatchObject({ endDate: "2026-12-13", force: true, recipients: ["ceo@corp.com", "cfo@corp.com"] });
     const updates = db.update.mock.calls.map((c) => c[0]);
+    expect(updates).toHaveLength(2);
     expect(updates[0]).toMatchObject({ where: { id: "s1" }, data: { lastStatus: "sent", lastError: null } });
     expect(updates[0].data.lastSentAt).toBeInstanceOf(Date);
     expect(updates[1]).toMatchObject({ where: { id: "s2" }, data: { lastStatus: "failed", lastError: "LARK_RECIPIENT_NOT_FOUND: 找不到" } });
     expect(updates[1].data.lastSentAt).toBeUndefined();
   });
 
+  it("只发给受理成功的订阅；全部正在发送时 409 且不发送", async () => {
+    db.findMany.mockResolvedValue(subs);
+    db.updateManyAndReturn.mockResolvedValueOnce([subs[1]]).mockResolvedValueOnce([]);
+    mocks.run.mockResolvedValueOnce([{ email: "cfo@corp.com", status: "sent" }]);
+    expect((await (await SEND(req({ ids: ["s1", "s2"] }))).json()).data.ids).toEqual(["s2"]);
+    await mocks.after.mock.calls[0]![0]();
+    expect(mocks.run.mock.calls[0]![0].recipients).toEqual(["cfo@corp.com"]);
+
+    const again = await SEND(req({ ids: ["s1", "s2"] }));
+    expect(again.status).toBe(409);
+    expect((await again.json()).error.code).toBe("REPORT_SENDING");
+    expect(mocks.after).toHaveBeenCalledTimes(1);
+    db.findMany.mockReset();
+  });
+
+  it("后台发送抛错时写回失败，不会一直停在发送中", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    db.findMany.mockResolvedValueOnce([subs[0]]);
+    db.updateManyAndReturn.mockResolvedValueOnce([subs[0]]);
+    mocks.run.mockRejectedValueOnce(new Error("上传失败"));
+    await SEND(req({ ids: ["s1"] }));
+    await mocks.after.mock.calls[0]![0]();
+    expect(db.updateMany.mock.calls[0]![0]).toEqual({
+      where: { id: { in: ["s1"] }, lastStatus: "sending" }, data: { lastStatus: "failed", lastError: "上传失败" },
+    });
+    quiet.mockRestore();
+  });
+
+  it("列表：超过 10 分钟仍为发送中的显示为失败，刚开始的保持发送中", async () => {
+    const at = (min: number) => new Date(Date.now() - min * 60_000);
+    db.findMany.mockResolvedValueOnce([
+      { id: "s1", lastStatus: "sending", updatedAt: at(1) }, { id: "s2", lastStatus: "sending", updatedAt: at(11) },
+    ]);
+    const list = (await (await GET(req(undefined, "GET"))).json()).data.subscriptions;
+    expect(list.map((x: { lastStatus: string }) => x.lastStatus)).toEqual(["sending", "failed"]);
+    expect(list[1].lastError).toContain("发送中断");
+  });
+
   it("缺省 ids 发给全部启用的订阅；没有订阅时直接返回空", async () => {
     db.findMany.mockResolvedValueOnce([]);
     const json = await (await SEND(req({}))).json();
     expect(db.findMany.mock.calls[0]![0].where).toEqual({ enabled: true });
-    expect(json.data.results).toEqual([]);
+    expect(json.data.ids).toEqual([]);
     expect(mocks.run).not.toHaveBeenCalled();
   });
 
