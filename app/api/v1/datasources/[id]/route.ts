@@ -67,11 +67,12 @@ export async function PUT(
         throw new ApiError(400, "INVALID_REQUEST", "Google Ads 仅支持修改名称、客户 ID 和经理 ID，使用固定官方 endpoint 与服务端 ADC");
       }
       // 保留同步用的经理账户列表（页面只编辑默认经理；改默认经理时新值排在列表首位）；
-      // 清空经理 ID（改为单账户模式）时列表一并清空
+      // 清空经理 ID（改为单账户模式）时列表一并清空；直接授权的客户账号始终保留
       const next = googleAdsSourceConfig(
         input.customerId ?? config.customerId as string | undefined,
         input.loginCustomerId ?? config.loginCustomerId as string | undefined,
         input.loginCustomerId === "" ? undefined : (record.config as { loginCustomerIds?: string[] } | null)?.loginCustomerIds,
+        (record.config as { directCustomerIds?: string[] } | null)?.directCustomerIds,
       );
       for (const key of Object.keys(config)) delete config[key];
       Object.assign(config, next);

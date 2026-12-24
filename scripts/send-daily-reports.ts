@@ -1,12 +1,13 @@
 /**
  * 每日投放日报 Lark 定时发送（CLI 入口，外部 cron 每日调用）
  *
- * 收件人来自管理页「报告订阅」（cause.report_subscriptions，仅启用的订阅），每人依次收到
- * 综述文字、渠道总体情况图与详细数据 PDF。管理页「立即发送」与本脚本共用同一投递链路。
+ * 收件人来自管理页「报告订阅」（cause.report_subscriptions，仅启用的订阅）。六个项目各是一个独立任务，
+ * 依次执行，每人按所选项目收到综述文字、渠道总体情况图与详细数据 PDF；一个项目失败不影响其他项目。管理页「立即发送」与本脚本共用同一投递链路。
  * 职责：Cause 发数据分析日报；Decision 发转化率告警，两边 Lark 逻辑各自一份、互不依赖。
  *
- * 运行：npx tsx scripts/send-daily-reports.ts [--date YYYY-MM-DD] [--to a@x.com,b@y.com] [--force] [--dry-run]
+ * 运行：npx tsx scripts/send-daily-reports.ts [--date YYYY-MM-DD] [--project Nustar,Okada] [--to a@x.com,b@y.com] [--force] [--dry-run]
  *   --date     统计截止日（默认 UTC+8 的昨天）
+ *   --project  只处理这些项目，逗号分隔（默认全部六个；含空格时加引号，如 "PT Gaming"）
  *   --to       临时指定收件人（不读订阅表，联调发给自己用；不受 LARK_REPORT_ENABLED 开关限制）
  *   --force    忽略「当日已发送」标记强制重发
  *   --dry-run  只生成图与 PDF 到 .reports/ 并打印综述文字，不调用 Lark
@@ -31,41 +32,61 @@ const toArg = argOf("--to");
 
 // 动态导入：确保 .env 先于 env 校验加载
 const { env } = await import("../lib/env");
+const { ADJUST_PROJECTS } = await import("../lib/server/integrations/adjust-projects");
 const { yesterdayUtc8 } = await import("../lib/server/reports/daily-report-core");
 const delivery = await import("../lib/server/reports/daily-report-delivery");
 const subscriptions = await import("../lib/server/reports/report-subscriptions");
 
 const endDate = argOf("--date") ?? yesterdayUtc8();
 
+/** 解析 --project；写错项目名直接报错，不静默忽略 */
+function parseProjects(raw: string | undefined) {
+  if (raw === undefined) return [...ADJUST_PROJECTS];
+  const names = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  const bad = names.filter((n) => !ADJUST_PROJECTS.some((p) => p === n));
+  if (bad.length || !names.length) throw new Error(`--project 无效：${bad.join("、") || "（空）"}，可选 ${ADJUST_PROJECTS.join("、")}`);
+  return ADJUST_PROJECTS.filter((p) => names.includes(p));
+}
+
 try {
+  const projects = parseProjects(argOf("--project"));
   if (dryRun) {
-    const report = await delivery.buildDailyReport(endDate, { log: console.log });
     const outDir = resolve(".reports");
     await mkdir(outDir, { recursive: true });
-    for (const f of [report.pdf, report.image]) if (f) await writeFile(join(outDir, f.fileName), f.data);
-    console.log(`（dry-run，不发送）PDF 与渠道总体情况图已写入 ${outDir}\n`);
-    console.log(delivery.buildReportText(report, Boolean(report.image)));
-    process.exit(0);
+    let failed = 0;
+    for (const project of projects) {
+      try {
+        const report = await delivery.buildDailyReport(endDate, project, { log: console.log });
+        for (const f of [report.pdf, report.image]) if (f) await writeFile(join(outDir, f.fileName), f.data);
+        console.log(`${delivery.buildReportText(report, Boolean(report.image))}\n`);
+      } catch (e) {
+        failed++;
+        console.error(`❌ ${project} 生成失败：${delivery.errorText(e)}\n`);
+      }
+    }
+    console.log(`（dry-run，不发送）生成 ${projects.length - failed} 个项目，失败 ${failed}，PDF 与渠道总体情况图写入 ${outDir}`);
+    process.exit(failed ? 1 : 0);
   }
 
-  let results: Array<{ status: string }>;
+  let results: Array<{ projects: Array<{ status: string }> }>;
   if (toArg) {
     // 联调：直接发给指定收件人，不读写订阅表
     const recipients = delivery.parseRecipients(toArg);
     if (!recipients.length) throw new Error("--to 未提供有效邮箱");
-    console.log(`→ 生成并发送日报（截止 ${endDate}，临时收件人 ${recipients.length} 个）...`);
-    results = await delivery.runDailyReportDelivery({ endDate, recipients, client: subscriptions.larkClientFromEnv(), force, log: console.log });
+    console.log(`→ 生成并发送日报（截止 ${endDate}，项目 ${projects.join("、")}，临时收件人 ${recipients.length} 个）...`);
+    results = await delivery.runProjectDeliveries({ endDate, recipients: recipients.map((email) => ({ email, projects })), client: subscriptions.larkClientFromEnv(), force, log: console.log });
   } else {
     if (!env.LARK_REPORT_ENABLED) {
       console.log("（LARK_REPORT_ENABLED 未开启，跳过定时发送；联调可用 --to 指定收件人或 --dry-run 预览）");
       process.exit(0);
     }
     console.log(`→ 生成并发送日报（截止 ${endDate}，收件人取管理页启用的订阅）...`);
-    results = await subscriptions.deliverToSubscriptions({ endDate, force, log: console.log });
-    if (!results.length) console.log("（没有启用的订阅，未发送）");
+    results = await subscriptions.deliverToSubscriptions({ endDate, projects, force, log: console.log });
+    if (!results.length) console.log("（没有启用的订阅选择这些项目，未发送）");
   }
 
-  const count = (s: string) => results.filter((r) => r.status === s).length;
+  // 按「收件人 × 项目」计数
+  const count = (s: string) => results.flatMap((r) => r.projects).filter((r) => r.status === s).length;
   console.log(`完成：发送 ${count("sent")}，跳过 ${count("skipped")}，失败 ${count("failed")}`);
   process.exit(count("failed") ? 1 : 0);
 } catch (err) {

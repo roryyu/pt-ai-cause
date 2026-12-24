@@ -1,16 +1,17 @@
 /**
- * Adjust 渠道匹配规则：按「network + app 包名」把每条 Adjust 明细归到唯一渠道分类
+ * PT Gaming 的 Adjust 渠道匹配规则（其他项目见 project-channel-rules.ts）：按「network + app 包名」把每条 Adjust 明细归到唯一渠道分类
  *
- * 规则来源：《PT渠道匹配规则.xlsx》（统计规则 / 渠道映射 / 包名规则三张表，2026-12-23 版）。
+ * 规则来源：《最新PT渠道匹配规则.xlsx》（统计规则 / 渠道映射 / 包名规则三张表，2026-12-24 版）。
  * 名单更新时直接改本文件；匹配前 network 与 app 均去首尾空格、转小写后全名匹配，不按前缀猜测。
  *
  * 判定顺序：废弃包 → 排除渠道 →（首存门槛由调用方按 60 天汇总判断）→ GP 包优先判量别 → 渠道映射 → 包名规则。
  */
 
-/** 归类结果：六个付费渠道 + 只计入付费合计 / 免费 / Adjust 的 H5（仅核对，不入表）/ 暂挂 / 排除 */
+/** 归类结果：七个付费渠道（Google Ads-H5 不取自 Adjust）+ 其他付费 / 免费 / Adjust 的 H5（仅核对，不入表）/ 暂挂 / 排除 */
 export type AdjustChannel =
   | "OEM" | "DSP" | "FB" | "TT" | "Google Ads-App"
-  | "paid-other" // 只计入付费合计：iOS 自然量、GP 包中的非 Organic 其他来源
+  | "iOS" // iOS 包的 Organic（App Store 自然量），计付费
+  | "paid-other" // GP 包中没有明确媒体的非 Organic 来源，计付费
   | "free"
   | "gp-organic" // 免费：三个有效 GP 包的 Organic，单列为「GP包-Organic」
   | "adjust-h5" // Google Ads-H5 只取 Google Ads 后台，Adjust 侧不计入
@@ -84,9 +85,9 @@ const PACKAGE_RULES: Record<string, Record<string, AdjustChannel>> = {
     "PlayTime": "adjust-h5",
   },
   "Google Organic Search": {
-    "Googleplay": "paid-other",
-    "PtgamingGoogleplayLite": "paid-other",
-    "ptgaminglite": "paid-other",
+    "Googleplay": "Google Ads-App",
+    "PtgamingGoogleplayLite": "Google Ads-App",
+    "ptgaminglite": "Google Ads-App",
   },
   "Imported devices": {
     "Huawei": "OEM",
@@ -95,7 +96,7 @@ const PACKAGE_RULES: Record<string, Record<string, AdjustChannel>> = {
     "Xiaomi": "OEM",
   },
   "Organic": {
-    "IOS": "paid-other",
+    "IOS": "iOS",
     "PlayTime Fb001": "FB",
     "Googleplay": "gp-organic",
     "PtgamingGoogleplayLite": "gp-organic",
@@ -141,11 +142,14 @@ const PACKAGES = new Map(
 
 export const isDeprecatedApp = (app: string): boolean => DEPRECATED_APPS.has(normalizeName(app));
 
+/** 按 network 排除全部指标的来源；入参须已规范化 */
+export const isExcludedNetwork = (net: string): boolean => EXCLUDED_NETWORKS.has(net) || net.includes("作废");
+
 /** 单条 Adjust 明细归类（不含首存门槛） */
 export function classifyAdjust(network: string, app: string): AdjustChannel {
   const net = normalizeName(network);
   const pkg = normalizeName(app);
-  if (isDeprecatedApp(app) || EXCLUDED_NETWORKS.has(net) || net.includes("作废")) return "excluded";
+  if (isDeprecatedApp(app) || isExcludedNetwork(net)) return "excluded";
 
   const group = GROUP_OF.get(net);
   const channel = group ? PACKAGES.get(`${group}|${pkg}`) : DIRECT.get(net);

@@ -2,7 +2,7 @@ import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { ApiError, handleApiError, ok, readJson, requireActor } from "@/lib/server/api-runtime";
 import { normalizeRecipient } from "@/lib/server/reports/daily-report-delivery";
-import { SUBSCRIPTION_SELECT } from "@/lib/server/reports/report-subscriptions";
+import { ProjectsSchema, SUBSCRIPTION_SELECT } from "@/lib/server/reports/report-subscriptions";
 
 export const runtime = "nodejs";
 
@@ -11,11 +11,12 @@ const UpdateSubscriptionSchema = z
   .object({
     email: z.string().min(1).max(254),
     name: z.string().trim().max(100),
+    projects: ProjectsSchema,
     enabled: z.boolean(),
   })
   .partial();
 
-/** PATCH /api/v1/report-subscriptions/:id — 修改邮箱、备注或启用状态 */
+/** PATCH /api/v1/report-subscriptions/:id — 修改邮箱、备注、接收的项目或启用状态 */
 export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
     await requireActor(request);

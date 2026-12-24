@@ -114,6 +114,9 @@ describe("POST /api/v1/daily-metrics", () => {
     expect(call[1]).toEqual(["计划A"]);
     expect(call[2]).toBe("2026-11-01");
     expect(call[3]).toBe("2026-11-30");
+    // 表内含六个项目，只取 PT Gaming
+    expect(call[0] as string).toContain("AND project = $4");
+    expect(call[4]).toBe("PT Gaming");
     mocks.prisma.$queryRawUnsafe.mockClear();
     await POST(req({ ...body, campaigns: [{ externalId: "23666557148" }] }));
     // 无 name 时仍查日报表 + 事件表，仅跳过 adjust

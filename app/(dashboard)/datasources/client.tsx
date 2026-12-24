@@ -26,7 +26,7 @@ interface DataSourceItem {
   status: string;
   createdAt: string | null;
   endpoint: string;
-  meta: { protocol: "rest" | "graphql" | "ga4" | "google_ads"; authType: string; authConfigured: boolean | null; propertyId?: string; customerId?: string; loginCustomerId?: string; loginCustomerIds?: string[] } | null;
+  meta: { protocol: "rest" | "graphql" | "ga4" | "google_ads"; authType: string; authConfigured: boolean | null; propertyId?: string; customerId?: string; loginCustomerId?: string; loginCustomerIds?: string[]; directCustomerIds?: string[] } | null;
 }
 
 interface DataSourceTestResult {

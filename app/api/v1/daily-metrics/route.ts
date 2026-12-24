@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { handleApiError, ok, readJson } from "@/lib/server/api-runtime";
 import { prisma } from "@/lib/db";
+import { PT_GAMING } from "@/lib/server/integrations/adjust-projects";
 
 /**
  * POST /api/v1/daily-metrics — Google Ads 投放日指标直查（内网机对机，无鉴权）
@@ -14,7 +15,7 @@ import { prisma } from "@/lib/db";
  * - Firstdeposit-s2s / Register-s2s：Google Ads S2S 事件次数（自事件表
  *   data.google_ads_daily_event_metrics 按 action_name 取 all_conversions，
  *   可含小数归因信用，不取整；无事件行补 0，行契约不变）。
- * 再查 data.adjust_daily_metrics 按计划×日聚合 installs/first_deposit_cnt/recall_deposit_cnt，
+ * 再查 data.adjust_daily_metrics（只取 PT Gaming 项目，避免其他项目的同名计划混入）按计划×日聚合 installs/first_deposit_cnt/recall_deposit_cnt，
  * null 安全相加拼回 google 行（adjust 表无 campaign_id，仅按计划名匹配；adjust 独有的计划×日不新增行）。
  * 按 campaign_network × stat_date 聚合（跨客户账户同计划求 SUM）；窗口上限 366 天、行数上限 20000。
  */
@@ -112,10 +113,12 @@ export async function POST(request: Request) {
            FROM data.adjust_daily_metrics
            WHERE stat_date BETWEEN $2::date AND $3::date
              AND campaign_network = ANY($1::text[])
+             AND project = $4
            GROUP BY 1, 2`,
           names,
           input.from,
           input.to,
+          PT_GAMING,
         )
       : [];
     const adjustByKey = new Map(adjust.map((r) => [`${r.campaignNetwork}|${r.statDate}`, r]));

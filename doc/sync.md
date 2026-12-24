@@ -11,7 +11,7 @@
 | 认证 | 服务账号 ADC：`.env` 的 `GOOGLE_APPLICATION_CREDENTIALS` | `.env` 的 `ADJUST_API_TOKEN`（Bearer） |
 | 账户范围 | 数据源 config 里的经理账户，自动发现其下全部启用的客户账号 | 一个 Adjust 账号，全部 network |
 | 时区 | 各客户账号自己的时区（目前都是 UTC+8） | `ADJUST_RS_UTC_OFFSET`，默认 `+08:00` |
-| 落地表 | `data.google_ads_daily_*` 共 7 张 | `data.adjust_daily_metrics` 1 张 |
+| 落地表 | `data.google_ads_daily_*` 共 7 张 | `data.adjust_daily_metrics`、`data.adjust_daily_app_metrics` 2 张 |
 | 粒度 | 日 × 客户账号 × Campaign（明细表再往下拆） | 日 × network × 国家 × 系统 × 计划 |
 | 默认同步范围 | 昨天（`--days 1`，按账户时区） | 近 3 天（`--days 3`，覆盖 Adjust 的数据修正） |
 | 核心代码 | `lib/server/integrations/google-ads-sync.ts` | `lib/server/integrations/adjust-sync.ts` |
@@ -44,14 +44,30 @@
 1. **读取数据源配置**：`cause.data_sources` 里名为 `Google Ads` 的 API 数据源。config 含：
    - `customerId`：默认查询账户，给实时查询用；
    - `loginCustomerId`：默认经理账户；
-   - `loginCustomerIds`：同步的全部经理账户，目前是 `3352470562`、`8447782295`。
+   - `loginCustomerIds`：同步的全部经理账户，目前是 `3352470562`、`8447782295`、`6788930033`、`6333038982`；
+   - `directCustomerIds`：直接授权给服务账号、不在经理账户下的客户账号，目前是 `8842728584`、`6395770141`、`4174904100`、`8319458309`。
 
    由 `scripts/init-google-ads-source.ts` 登记，**不在 `.env`**。
 2. **发现账户**：对每个经理查询 `customer_client`，留下非经理、启用、10 位 ID 的客户账号。
    - 每个客户账号经它所属的经理查询（请求头 `login-customer-id`）。同一客户在多个经理下时，取第一个经理。
    - 某个经理枚举失败只记告警，不影响其他经理。
    - 经理下新增的客户账号，下次同步自动纳入，**不用改配置**。
-   - 目前 3 个客户账号：`9418580384` playtime-brand-001、`5815843411` playtime-Entertainment-001、`2496010497` PT Gaming。
+   - 直接授权的客户账号逐个读取，查询时不带 `login-customer-id`。这类账号**不会自动发现**，新增时要改配置。某个读取失败只记告警。
+   - 目前 9 个客户账号，与项目的对应关系在 [google-ads-projects.ts](../lib/server/integrations/google-ads-projects.ts)：
+
+     | 项目 | 客户账号 | 名称 | 来源 | 注册动作 | 首充动作 |
+     | --- | --- | --- | --- | --- | --- |
+     | PT Gaming | `9418580384` | playtime-brand-001 | 经理 `3352470562` | `Register-s2s` | `Firstdeposit-s2s` |
+     | PT Gaming | `5815843411` | playtime-Entertainment-001 | 经理 `3352470562` | 同上 | 同上 |
+     | PT Gaming | `2496010497` | PT Gaming | 经理 `8447782295` | 同上 | 同上 |
+     | Nustar | `3858134141` | Nustar | 经理 `6333038982` | `Regist` | `Firstdeposit` |
+     | Okada | `4174904100` | Okada Play | 直接授权 | `API_Register` | `API_FirstDeposit` |
+     | FBM | `6395770141` | FBM Play | 直接授权 | `Register-s2s` | `FirstDeposit` |
+     | Hann | `8842728584` | Hann Online | 直接授权 | `Register-s2s` | `FirstDeposit` |
+     | NWR | `8319458309` | NWR Play | 直接授权 | `API_Register` | `API_FirstDeposit` |
+     | 不归项目 | `4163155701` | okplay-001 | 经理 `6788930033` | — | — |
+
+   - **直接写 SQL 查这些表时，要按 `customer_id` 限定项目**，否则是全部项目的合计。
 3. **建表**（幂等）：7 张表都执行 `ensure*Table`。
 4. **按账户 × 天拉取并落库**：日期按各账户时区计算。每个账户每天依次处理：
    1. 日报
@@ -131,18 +147,20 @@ LIMIT 10000
 
 `runAdjustSync(options)`，[lib/server/integrations/adjust-sync.ts](../lib/server/integrations/adjust-sync.ts)：
 
-1. **校验事件 slug**：请求 `/events`，确认 `register`、`firstdeposit`、`recalldeposit` 三个自定义事件还在。
+每次都同步三个账户、六个项目（见 4.4），最多 4 个请求并行。
+
+1. **校验事件 slug**：逐账户请求 `/events`，确认 `register`、`firstdeposit`、`recalldeposit` 三个自定义事件还在（PhilWeb 另查 `注册`、`首充`）。
    - 报告里的指标名是「事件 id + `_events`」。如果上游把事件改了名，对应指标会变成 0，所以这里先发告警。
    - 校验失败不阻断同步。
 2. **建表**：`ensureTable`。`--reset` 会先 DROP 再重建，用于主键变更或全量重新同步。
    - 兼容旧表：旧列名 `downloads` 会自动改名为 `reinstalls`。
-3. **按天拉 `/csv_report`**：5 个维度 `day, network, country_code, os_name, campaign_network`，17 个可加指标，`sort=-installs`。
+3. **按账户、按天拉 `/csv_report`**：5 个维度 `day, network, country_code, os_name, campaign_network`，17 个可加指标，`attribution_source=first`，`sort=-installs`。PhilWeb 账户另加 `app` 维度，用来区分项目，落库前按项目汇总。
    - 单次请求超时 90 秒；429、5xx 和网络异常会退避重试。
    - 返回 204 表示那天没有数据，跳过。
    - CSV 解析用 `connectors/csv.ts`，会去掉 BOM 并推断数值；`day`、`network`、`country_code` 为空的行会被剔除。
-   - 每批 400 行 upsert。
-   - 随后另拉一份 `day, app, network`（安装、注册、首存，每次请求最多 30 天），写入 `data.adjust_daily_app_metrics`，供渠道总体情况图按包名归类；失败只告警，不影响主表。
-4. **挂载语义模型**：「Adjust 投放日指标」（`semantic_model_adjust_daily`，17 指标、5 维），先删后插。
+   - 按「项目 × 日」整体替换：同一事务内先删后插，每批 400 行。只覆盖写会残留上游修正后已消失的行。请求失败或没有数据时不删除旧数据。
+   - 随后另拉一份 `day, app, network`（安装、注册、首存，每次请求最多 30 天），写入 `data.adjust_daily_app_metrics`，供投放日报按包名归类；失败只告警，不影响主表。
+4. **挂载语义模型**：「Adjust 投放日指标」（`semantic_model_adjust_daily`，17 指标、6 维，含 `project`），先删后插。不按 `project` 筛选时是六个项目的合计。
    - 关联已登记的 API 数据源「Adjust 报告服务」，用于血缘追溯。
 5. **登记口径指标**：写入 `cause.metrics`，包括基础指标和派生率目录（FD 转化率、CTR、eCPI 等，公式仅作口径说明）。
 6. **验证**：打印库内天数、行数、总安装、总首充、总花费。
@@ -155,12 +173,13 @@ LIMIT 10000
 | --- | --- |
 | **同步全部 network**，不按计划名过滤 | Adjust 是全渠道归因平台，厂商商店、程序化、自然量、web 等都要落库。2026-12-14 起取消了按 `decision.campaigns` 过滤的白名单；之前只同步了 Google 相关渠道，导致报告数据不连续 |
 | 5 维粒度：日 × network × 国家 × 系统 × 计划 | 能按渠道、国家、系统、计划下钻。这已经是单日请求能稳定返回的最大粒度（约 8.6k 行、24 秒） |
+| 首次归因 `attribution_source=first` | 与 Adjust 管理端报表一致，便于直接核对。上游缺省是动态归因（dynamic），会把再归因用户的注册、首充等算到再归因来源；安装数两种口径相同。2026-12-24 起统一改为首次归因 |
 | 默认回补 3 天 | Adjust 是 T+1，并且会修正最近几天的数据，每次重拉 3 天来覆盖 |
 | 相对日期 `-Nd:-Nd` 由上游按 `utc_offset` 解释 | 避免本地时区换算出错。`--from/--to` 用绝对日期，用于补历史中段 |
 | 本地列名对齐上游：`reinstalls`，不用 `downloads` | 上游没有 `downloads` 指标（请求会返回 400）。「重新下载安装」就是 `reinstalls`，与首次归因安装 `installs` 是不同口径 |
 | 没有收入、ROAS、eCPI 原始列 | 这些指标需要额外权限，本账号拿不到 |
 | `network_cost` 恒为 0 但保留 | 该账号没对接渠道成本 API。保留这一列是为了对齐官方的三种花费口径，接入后自动有数 |
-| 建表只靠 `ensureTable`，没有 Prisma 迁移 | 历史原因：这张表比迁移体系更早，由同步代码自行维护 |
+| 主表由 `ensureTable` 建，迁移只负责加 `project` 列 | 历史原因：主表比迁移体系更早。改列时须同步修改 `ensureTable` 与迁移 |
 
 ### 4.3 口径约定
 
@@ -168,6 +187,22 @@ LIMIT 10000
 - `daus` 跨天相加得到的是「人日」，要算平均日活需除以天数。
 - `os_name`、`campaign_network` 可能是空串，例如自然量没有计划名。
 - Google 渠道的数据同时出现在 Adjust（network 名带 Google 字样）和 Google Ads 表里。为避免重复计算，Adjust 日报排除 Google 的 network，按其他渠道汇总。
+
+### 4.4 账户与项目
+
+定义在 [adjust-projects.ts](../lib/server/integrations/adjust-projects.ts)。同一个 `ADJUST_API_TOKEN` 可访问三个账户，请求头 `X-Account-ID` 指定账户，不带时只返回 PlayMate。
+
+| 账户 | `project` | 区分方式 |
+| --- | --- | --- |
+| PlayMate（31801） | `PT Gaming` | 整个账户 |
+| Premier Online（36048） | `Nustar` | 整个账户 |
+| PhilWeb（37300） | `Okada` / `FBM` / `Hann` / `NWR` | 应用名前缀 `ok-` / `fbmplay` / `hannonline-` / `NWR-` |
+
+- **查询时必须带 `project` 条件**，否则是六个项目的合计；不同项目有同名的 network 和应用（如 `Organic`、`Googleplay`）。
+- Hann 的事件用中文命名（`注册`、`首充`），同步时对应到 `register_cnt`、`first_deposit_cnt`。
+- 接入时 Okada、FBM、Hann 没有复充事件数据，`recall_deposit_cnt` 为 0。
+- PhilWeb 新建应用的前缀对不上时，数据不落库并告警，在 `adjust-projects.ts` 补上前缀后重跑。
+- `/api/v1/daily-metrics` 只取 `PT Gaming`，投放日报按项目各出一份。
 
 ## 5. 数据结构
 
@@ -243,12 +278,13 @@ LIMIT 10000
 ### 5.2 Adjust
 
 **`data.adjust_daily_metrics`**：本地 675,468 行，2026-10-01 至 2026-12-13，264 个 network
-- 主键：`stat_date, network, country_code, os_name, campaign_network`
+- 主键：`project, stat_date, network, country_code, os_name, campaign_network`
 - 索引：`idx_adm_date`、`idx_adm_network`
-- 没有 Prisma 迁移，由 `ensureTable` 建表
+- 由 `ensureTable` 建表；`project` 列由迁移 `20261224100000_adjust_tables_project` 加入
 
 | 列 | 上游 slug | 类型 | 含义 |
 | --- | --- | --- | --- |
+| `project` | — | TEXT | 项目，见 4.4 |
 | `stat_date` | `day` | DATE | 统计日（UTC+8） |
 | `network` | `network` | TEXT | 渠道 |
 | `country_code` | `country_code` | TEXT | 小写 ISO 国家码 |

@@ -37,6 +37,7 @@ beforeEach(() => {
   mocks.request.mockReset().mockImplementation(async ({ url, headers }: { url: string; headers: Record<string, string> }) => {
     const manager = headers["login-customer-id"];
     if (failManager && manager === failManager) throw Object.assign(new Error("denied"), { response: { status: 403, data: {} } });
+    if (!manager && url.includes("/customers/8842728584/")) return { data: { results: [{ customer: { id: "8842728584", descriptiveName: "Hann Online", manager: false, status: "ENABLED" } }] } };
     if (!manager) return { data: { results: [{ customer: { id: "9418580384", descriptiveName: "playtime-brand-001" } }] } };
     expect(url).toContain(`/customers/${manager}/googleAds:search`);
     return { data: { results: MANAGER_ROWS[manager] ?? [] } };
@@ -101,6 +102,16 @@ describe("GET /api/v1/google-ads-accounts", () => {
     config = { customerId: "9418580384" };
     const res = await GET(req());
     expect((await res.json()).data).toEqual([{ customerId: "9418580384", customerName: "playtime-brand-001", managerId: null, managerName: null }]);
+  });
+});
+
+describe("直接授权的客户账号", () => {
+  it("不带经理查询，与经理下的账号一并列出，经理字段为 null", async () => {
+    config = { loginCustomerId: "8447782295", directCustomerIds: ["8842728584"] };
+    expect((await (await GET(req())).json()).data).toEqual([
+      { customerId: "2496010497", customerName: "PT Gaming", managerId: "8447782295", managerName: "PT Gaming MCC" },
+      { customerId: "8842728584", customerName: "Hann Online", managerId: null, managerName: null },
+    ]);
   });
 });
 

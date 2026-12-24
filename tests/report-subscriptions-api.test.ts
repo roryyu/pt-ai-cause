@@ -36,7 +36,7 @@ vi.mock("@/lib/server/auth/session", () => ({
 // 投递链路（PDF 生成 + Lark）另有单测，这里只验证接口编排
 vi.mock("@/lib/server/reports/daily-report-delivery", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/server/reports/daily-report-delivery")>()),
-  runDailyReportDelivery: mocks.run,
+  runProjectDeliveries: mocks.run,
 }));
 
 import { GET, POST } from "@/app/api/v1/report-subscriptions/route";
@@ -62,7 +62,7 @@ describe("列表与绑定", () => {
   it("列表附带 Lark 凭据与定时开关状态", async () => {
     db.findMany.mockResolvedValueOnce([{ id: "s1", email: "ceo@corp.com" }]);
     const json = await (await GET(req(undefined, "GET"))).json();
-    expect(json.data).toEqual({ subscriptions: [{ id: "s1", email: "ceo@corp.com" }], larkConfigured: true, scheduleEnabled: false });
+    expect(json.data).toEqual({ subscriptions: [{ id: "s1", email: "ceo@corp.com" }], projects: ["PT Gaming", "Nustar", "Okada", "FBM", "Hann", "NWR"], larkConfigured: true, scheduleEnabled: false });
   });
 
   it("绑定：邮箱转小写入库，记录创建人", async () => {
@@ -71,7 +71,7 @@ describe("列表与绑定", () => {
     const res = await POST(req({ email: " CEO@Corp.com ", name: "CEO" }));
     expect(res.status).toBe(201);
     const data = db.create.mock.calls[0]![0].data;
-    expect(data).toMatchObject({ email: "ceo@corp.com", name: "CEO", enabled: true, createdBy: "user_test" });
+    expect(data).toMatchObject({ email: "ceo@corp.com", name: "CEO", projects: ["PT Gaming"], enabled: true, createdBy: "user_test" });
     expect(data.id).toMatch(/^report_sub_/);
   });
 
@@ -81,6 +81,21 @@ describe("列表与绑定", () => {
     const res = await POST(req({ email: " oc_4b1A7b75bd1979292d679ff71bc30741 ", name: "投放群" }));
     expect(res.status).toBe(201);
     expect(db.create.mock.calls[0]![0].data).toMatchObject({ email: "oc_4b1A7b75bd1979292d679ff71bc30741", name: "投放群" });
+  });
+
+  it("选择项目：去重并按固定顺序保存；空列表或未知项目 400", async () => {
+    db.findUnique.mockResolvedValueOnce(null);
+    db.create.mockImplementationOnce(async ({ data }) => data);
+    expect((await POST(req({ email: "a@corp.com", projects: ["NWR", "PT Gaming", "NWR"] }))).status).toBe(201);
+    expect(db.create.mock.calls[0]![0].data.projects).toEqual(["PT Gaming", "NWR"]);
+    expect((await POST(req({ email: "a@corp.com", projects: [] }))).status).toBe(400);
+    expect((await POST(req({ email: "a@corp.com", projects: ["其他"] }))).status).toBe(400);
+
+    db.findUnique.mockResolvedValueOnce({ email: "a@corp.com" });
+    db.update.mockResolvedValueOnce({ id: "s1" });
+    expect((await PATCH(req({ projects: ["Hann", "Okada"] }, "PATCH"), params("s1"))).status).toBe(200);
+    expect(db.update.mock.calls[0]![0].data).toEqual({ projects: ["Okada", "Hann"] });
+    expect((await PATCH(req({ projects: [] }, "PATCH"), params("s1"))).status).toBe(400);
   });
 
   it("重复邮箱 409；非法邮箱 400", async () => {
@@ -116,16 +131,16 @@ describe("修改与解绑", () => {
 
 describe("立即发送", () => {
   const subs = [
-    { id: "s1", email: "ceo@corp.com" },
-    { id: "s2", email: "cfo@corp.com" },
+    { id: "s1", email: "ceo@corp.com", projects: ["PT Gaming", "Nustar"] },
+    { id: "s2", email: "cfo@corp.com", projects: ["Okada"] },
   ];
 
   it("受理后立即返回 202 并标记发送中，响应后才发送并回写结果", async () => {
     db.findMany.mockResolvedValueOnce(subs);
     db.updateManyAndReturn.mockResolvedValueOnce(subs);
     mocks.run.mockResolvedValueOnce([
-      { email: "ceo@corp.com", status: "sent", messageIds: ["om_1"] },
-      { email: "cfo@corp.com", status: "failed", error: "LARK_RECIPIENT_NOT_FOUND: 找不到" },
+      { email: "ceo@corp.com", status: "sent", projects: [{ project: "PT Gaming", status: "sent" }, { project: "Nustar", status: "sent" }] },
+      { email: "cfo@corp.com", status: "failed", error: "Okada：LARK_RECIPIENT_NOT_FOUND: 找不到", projects: [{ project: "Okada", status: "failed" }] },
     ]);
     const res = await SEND(req({ ids: ["s1", "s2"], date: "2026-12-13" }));
     expect(res.status).toBe(202);
@@ -136,22 +151,23 @@ describe("立即发送", () => {
 
     await mocks.after.mock.calls[0]![0]();
     const opts = mocks.run.mock.calls[0]![0];
-    expect(opts).toMatchObject({ endDate: "2026-12-13", force: true, recipients: ["ceo@corp.com", "cfo@corp.com"] });
+    expect(opts).toMatchObject({ endDate: "2026-12-13", force: true,
+      recipients: [{ email: "ceo@corp.com", projects: ["PT Gaming", "Nustar"] }, { email: "cfo@corp.com", projects: ["Okada"] }] });
     const updates = db.update.mock.calls.map((c) => c[0]);
     expect(updates).toHaveLength(2);
     expect(updates[0]).toMatchObject({ where: { id: "s1" }, data: { lastStatus: "sent", lastError: null } });
     expect(updates[0].data.lastSentAt).toBeInstanceOf(Date);
-    expect(updates[1]).toMatchObject({ where: { id: "s2" }, data: { lastStatus: "failed", lastError: "LARK_RECIPIENT_NOT_FOUND: 找不到" } });
+    expect(updates[1]).toMatchObject({ where: { id: "s2" }, data: { lastStatus: "failed", lastError: "Okada：LARK_RECIPIENT_NOT_FOUND: 找不到" } });
     expect(updates[1].data.lastSentAt).toBeUndefined();
   });
 
   it("只发给受理成功的订阅；全部正在发送时 409 且不发送", async () => {
     db.findMany.mockResolvedValue(subs);
     db.updateManyAndReturn.mockResolvedValueOnce([subs[1]]).mockResolvedValueOnce([]);
-    mocks.run.mockResolvedValueOnce([{ email: "cfo@corp.com", status: "sent" }]);
+    mocks.run.mockResolvedValueOnce([{ email: "cfo@corp.com", status: "sent", projects: [] }]);
     expect((await (await SEND(req({ ids: ["s1", "s2"] }))).json()).data.ids).toEqual(["s2"]);
     await mocks.after.mock.calls[0]![0]();
-    expect(mocks.run.mock.calls[0]![0].recipients).toEqual(["cfo@corp.com"]);
+    expect(mocks.run.mock.calls[0]![0].recipients).toEqual([{ email: "cfo@corp.com", projects: ["Okada"] }]);
 
     const again = await SEND(req({ ids: ["s1", "s2"] }));
     expect(again.status).toBe(409);

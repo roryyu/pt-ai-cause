@@ -13,11 +13,11 @@ import {
   assembleChannelOverview,
   computeOverviewWindows,
   loadChannelOverview,
-  overviewSummaryText,
   renderChannelOverviewHtml,
   type AdjustAppFact,
 } from "@/lib/server/reports/channel-overview";
 import { isItemVisible, renderChannelDetailHtml } from "@/lib/server/reports/channel-detail-report";
+import { classifyForProject } from "@/lib/server/reports/project-channel-rules";
 import { listDates } from "@/lib/server/reports/daily-report-core";
 
 const fact = (statDate: string, network: string, app: string, installs: number, registers: number, firstDeposits: number): AdjustAppFact =>
@@ -33,11 +33,14 @@ describe("归类规则", () => {
     ["Organic", "Googleplay", "gp-organic"], // GP 包只有 Organic 免费，单列
     ["Organic", "PtgamingGoogleplayLite", "gp-organic"],
     ["Organic", "ptgaminglite", "gp-organic"],
-    ["Google Organic Search", "Googleplay", "paid-other"],
+    ["Google Organic Search", "Googleplay", "Google Ads-App"],
+    ["Google Organic Search", "PtgamingGoogleplayLite", "Google Ads-App"],
+    ["Google Organic Search", "ptgaminglite", "Google Ads-App"],
+    ["Google Organic Search", "PlayTime", "pending"], // 规则表只列三个 GP 包
     ["web", "Googleplay", "paid-other"], // GP 包默认免费来源改计付费
     ["不认识的渠道", "ptgaminglite", "paid-other"],
     ["TikTok SAN", "Googleplay", "TT"], // GP 包有明确媒体归原媒体
-    ["Organic", "IOS", "paid-other"],
+    ["Organic", "IOS", "iOS"],
     ["Organic", "PlayTime Fb001", "FB"],
     ["Organic", "Huawei", "OEM"],
     ["Organic", "PlayTime", "free"],
@@ -50,6 +53,57 @@ describe("归类规则", () => {
     ["Oppo Ads", "Deprecated", "excluded"],
   ])("%s × %s → %s", (network, app, channel) => {
     expect(classifyAdjust(network, app)).toBe(channel);
+  });
+});
+
+describe("其他项目的归类规则", () => {
+  it.each([
+    ["Nustar", "Google Ads H5 -Inhouse", "nustar", "adjust-h5"],
+    ["Nustar", "Google Ads ACI", "ios", "Google Ads-App"],
+    ["Nustar", "Google Ads ACI", "Googleplay", "Google Ads-App"],
+    ["Nustar", "Organic", "Googleplay", "gp-organic"],
+    ["Nustar", "Untrusted Devices", "Googleplay", "paid-other"],
+    ["Nustar", "Organic", "facebook", "FB"],
+    ["Nustar", "FB-Adatha03", "facebook", "FB"], // 名称含 DSP 厂商，仍归 FB
+    ["Nustar", "Gadmobe3", "dsp", "DSP"],
+    ["Nustar", "Vivo Brand-Chrome Site", "nustar", "OEM"],
+    ["Nustar", "Tiktok W2A", "nustar", "TT"],
+    ["Nustar", "ELI_agent", "nustar", "free"],
+    ["Okada", "Operation link", "ok-official", "free"],
+    ["Okada", "Organic", "ok-oppo", "OEM"],
+    ["FBM", "FBM-OPPO ADS", "fbmplay", "OEM"], // 不因 FB 开头误归 FB
+    ["FBM", "Organic", "fbmplay", "free"],
+    ["Hann", "Organic", "hannonline-fb-official-1", "free"], // 接替官网包，不算 FB 投放
+    ["Hann", "hannonline-fb-official-1", "hannonline-fb-official-1", "free"],
+    ["Hann", "Organic", "hannonline-fb-newrochella", "FB"],
+    ["Hann", "Organic", "hannonline-官网", "free"],
+    ["Hann", "Organic", "hannonline-ios", "iOS"],
+    ["Hann", "SC_0911", "hannonline-oppo", "OEM"],
+    ["NWR", "NWR Play", "NWR-official", "free"],
+    ["NWR", "某新渠道", "NWR-official", "pending"],
+    ["NWR", "Viber", "NWR-official", "excluded"],
+    ["PT Gaming", "Organic", "PlayTime Fb001", "FB"], // PT Gaming 仍按名单
+  ] as const)("%s：%s × %s → %s", (project, network, app, channel) => {
+    expect(classifyForProject(project, network, app)).toBe(channel);
+  });
+});
+
+describe("其他项目的日报", () => {
+  const D = "2026-12-22";
+  it("H5 取 Google Ads 后台、不计 Adjust 的 H5；没有数据的渠道不显示；Organic 按应用包列出；标题带项目名", () => {
+    const o = assembleChannelOverview(D, [
+      fact(D, "Google Ads H5 -Inhouse", "nustar", 300, 30, 20),
+      fact(D, "Organic", "nustar", 1000, 50, 40),
+      fact(D, "Organic", "ios", 3, 0, 0), // 个位数安装：不单列，仍计入 Paid
+    ], [{ statDate: D, campaignName: "NS-KW-Com", installs: 0, registers: 70, firstDeposits: 60 }], "Nustar");
+    expect(o.rows.map((r) => r.label)).toEqual(["Paid", "Google Ads-H5", "Organic", "Total"]);
+    expect(o.rows[0]!.yesterday).toEqual({ installs: 3, registers: 70, firstDeposits: 60 });
+    expect(o.rows.at(-1)!.yesterday).toEqual({ installs: 1003, registers: 120, firstDeposits: 100 });
+    const pdf = renderChannelDetailHtml(o);
+    expect([...pdf.matchAll(/<tr class="item"><th scope="row">(.*?)<small>/g)].map((m) => m[1])).toEqual(["nustar"]); // Campaign 安装不足 200，隐藏
+    expect(pdf).toContain("<h1>Nustar 渠道详细数据</h1>");
+    expect(pdf).toContain('content: "Nustar 渠道详细数据');
+    expect(renderChannelOverviewHtml(o)).toContain("<h1>Nustar 渠道总体情况</h1>");
   });
 });
 
@@ -91,8 +145,9 @@ describe("汇总与渲染", () => {
   ]);
   const row = (label: string) => overview.rows.find((r) => r.label === label)!;
 
-  it("固定十行；Paid 含未单列来源，Total = Paid + Organic + GP包-Organic", () => {
-    expect(overview.rows.map((r) => r.label)).toEqual(["Paid", "OEM", "DSP", "FB", "TT", "Google Ads-H5", "Google Ads-App", "Organic", "GP包-Organic", "Total"]);
+  it("固定十一行；Paid = 七个渠道之和，Total = Paid + Organic + GP包-Organic", () => {
+    expect(overview.rows.map((r) => r.label)).toEqual(["Paid", "OEM", "DSP", "FB", "TT", "Google Ads-H5", "Google Ads-App", "iOS", "Organic", "GP包-Organic", "Total"]);
+    expect(row("iOS").yesterday).toEqual({ installs: 7, registers: 6, firstDeposits: 5 });
     expect(row("Google Ads-H5").yesterday).toEqual({ installs: 0, registers: 40, firstDeposits: 30 });
     expect(row("TT").yesterday.installs).toBe(0);
     expect(row("Paid").yesterday).toEqual({ installs: 107, registers: 66, firstDeposits: 45 });
@@ -106,9 +161,9 @@ describe("汇总与渲染", () => {
     expect(names("OEM")).toEqual(["Oppo Ads"]);
     expect(names("Google Ads-H5")).toEqual(["XC-B", "XC-A"]);
     expect(names("Paid")).toEqual([]);
-    // 不属于六个渠道的付费来源单独成组，与六个渠道相加等于 Paid
-    expect(overview.paidOther.items.map((i) => i.name)).toEqual(["Organic（iOS 自然量）"]);
-    const paidParts = [...overview.rows.filter((r) => r.kind === "sub"), overview.paidOther];
+    // 七个渠道相加等于 Paid
+    expect(names("iOS")).toEqual(["Organic（iOS 自然量）"]);
+    const paidParts = overview.rows.filter((r) => r.kind === "sub");
     for (const m of ["installs", "registers", "firstDeposits"] as const) {
       expect(paidParts.reduce((n, r) => n + r.month[m], 0)).toBe(row("Paid").month[m]);
     }
@@ -133,9 +188,21 @@ describe("汇总与渲染", () => {
     expect(get("Organic").items.map((i) => [i.name, i.yesterday.installs])).toEqual([["Organic", 1000]]);
     expect(get("GP包-Organic").items.map((i) => [i.name, i.yesterday.installs])).toEqual([["ptgaminglite", 300], ["Googleplay", 5]]);
     expect(get("Paid").yesterday.installs).toBe(7);
+    expect(get("Google Ads-App").items.map((i) => i.name)).toEqual(["Google Organic Search"]);
     expect(get("Total").yesterday.installs).toBe(1312);
     expect(o.daily.at(-1)!.installs).toBe(1312);
     expect(renderChannelOverviewHtml(o)).toContain('<tr class="gpOrganic"><th scope="row">GP包-Organic</th>');
+  });
+
+  it("GP 包其他付费来源并入 iOS，不影响 Paid 等于各渠道之和", () => {
+    const o = assembleChannelOverview(D, [
+      fact(D, "Organic", "IOS", 100, 10, 5),
+      fact(D, "Untrusted Devices", "ptgaminglite", 3, 1, 1),
+    ], []);
+    const ios = o.rows.find((r) => r.label === "iOS")!;
+    expect(ios.items.map((i) => i.name)).toEqual(["Organic（iOS 自然量）", "Untrusted Devices"]);
+    expect(ios.yesterday).toEqual({ installs: 103, registers: 11, firstDeposits: 6 });
+    expect(o.rows[0]!.yesterday).toEqual(ios.yesterday);
   });
 
   it("每日合计：本月 1 号至昨日，不含未匹配来源，相加等于 Total 本月；PDF 在表格上方画三条折线", () => {
@@ -153,12 +220,12 @@ describe("汇总与渲染", () => {
     const html = renderChannelDetailHtml(o);
     const head = (h: string) => h.match(/<thead>[\s\S]*?<\/thead>/)![0];
     expect(head(html)).toBe(head(renderChannelOverviewHtml(o)));
-    // 第一层 Paid / Organic / Total，第二层为 Paid 之后的六个渠道与 iOS
+    // 第一层 Paid / Organic / Total，第二层为 Paid 之后的七个渠道
     expect([...html.matchAll(/<tbody class="(\w+)">/g)].map((m) => m[1])).toEqual(["paid", ...Array(7).fill("sub"), "organic", "gpOrganic", "total"]);
     expect(html).toContain('<tr class="item"><th scope="row">A&lt;b&gt;&amp;C<small>Google Ads-H5</small></th>');
     const detail = renderChannelDetailHtml(overview);
     expect(detail).not.toContain("未匹配来源");
-    expect(renderChannelOverviewHtml(overview)).not.toContain('<th scope="row">iOS</th>');
+    expect(renderChannelOverviewHtml(overview)).toContain('<th scope="row">iOS</th>');
   });
 
   it("详细数据 PDF：昨日安装不足 200 的子项（含 Google Ads-H5）只隐藏不影响合计，第一、二层始终显示", () => {
@@ -207,63 +274,6 @@ describe("汇总与渲染", () => {
   });
 });
 
-describe("Lark 文字综述", () => {
-  const D = "2026-12-22";
-  const P = "2026-12-21";
-
-  it("Total / Organic / GP包-Organic / Paid 昨日较前日，持平与前日为 0 单独表述；下面按指标说明升降原因", () => {
-    const o = assembleChannelOverview("2026-12-01", [
-      fact("2026-12-01", "Organic", "PlayTime", 1100, 50, 30),
-      fact("2026-11-30", "Organic", "PlayTime", 1000, 100, 30),
-      fact("2026-12-01", "Oppo Ads", "Oppo", 100, 10, 5),
-      fact("2026-11-30", "Oppo Ads", "Oppo", 200, 10, 0),
-      fact("2026-12-01", "Organic", "ptgaminglite", 8, 0, 1),
-      fact("2026-11-30", "Organic", "ptgaminglite", 5, 0, 1),
-    ], []);
-    expect(overviewSummaryText(o).split("\n")).toEqual([
-      "昨日（12/1）较前日（11/30）：",
-      "Total：安装 1,208（↑0.2%），注册 60（↓45.5%），首充 36（↑16.1%）",
-      "Organic：安装 1,100（↑10.0%），注册 50（↓50.0%），首充 30（持平）",
-      "  · 安装上升是因为 apk 上升 10.0%",
-      "  · 注册下降是因为 apk 下降 50.0%",
-      "GP包-Organic：安装 8（↑60.0%），注册 0（前日为 0），首充 1（持平）",
-      "  · 安装上升是因为 ptgaminglite 上升 60.0%",
-      "Paid：安装 100（↓50.0%），注册 10（持平），首充 5（前日为 0）",
-      "  · 安装下降是因为 Oppo Ads 下降 50.0%",
-      "  · 首充上升是因为 Oppo Ads 新增 5",
-    ]);
-  });
-
-  it("升降原因：只列与大类同向的，最多 3 个，按增减数量排序；厂商 Organic 注明 OEM", () => {
-    const pair = (network: string, app: string, before: number, after: number) => [fact(P, network, app, before, 0, 1), fact(D, network, app, after, 0, 1)];
-    const o = assembleChannelOverview(D, [
-      ...pair("Oppo Ads", "Oppo", 1000, 1500),
-      ...pair("Organic", "Oppo", 1000, 1300),
-      ...pair("Vivo Ads", "Vivo", 1000, 1200),
-      ...pair("Xiaomi Ads", "Xiaomi", 1000, 1100), // 第 4 名不列
-      ...pair("TikTok SAN", "PlayTime", 1000, 900),
-      ...pair("unity-ios", "IOS", 1000, 990), // 不足前日合计的 0.5%
-    ], []);
-    expect(overviewSummaryText(o)).toContain("\n  · 安装上升是因为 Oppo Ads 上升 50.0%、OEM Organic 上升 30.0%、Vivo Ads 上升 20.0%");
-    expect(overviewSummaryText(o)).not.toContain("TikTok SAN");
-  });
-
-  it("升降原因：小渠道百分比再大也不列；都不足门槛时取影响最大的一个", () => {
-    const pair = (network: string, before: number, after: number) => [fact(P, network, "PlayTime", before, 0, 1), fact(D, network, "PlayTime", after, 0, 1)];
-    const small = overviewSummaryText(assembleChannelOverview(D, [...pair("web", 100000, 90000), ...pair("Organic", 100, 10)], []));
-    expect(small).toContain("\n  · 安装下降是因为 web 下降 10.0%\n");
-    const tiny = overviewSummaryText(assembleChannelOverview(D, [...pair("web", 100000, 99700), ...pair("Organic", 10000, 9900)], []));
-    expect(tiny).toContain("\n  · 安装下降是因为 web 下降 0.3%\n");
-  });
-
-  it("Google Ads-H5 的各 Campaign 合为一个渠道，文末不带说明", () => {
-    const h5 = (statDate: string, campaignName: string, firstDeposits: number) => ({ statDate, campaignName, installs: 0, registers: 0, firstDeposits });
-    const down = overviewSummaryText(assembleChannelOverview(D, [], [h5(P, "A", 100), h5(P, "B", 50), h5(D, "A", 40), h5(D, "B", 20)]));
-    expect(down).toContain("  · 首充下降是因为 Google Ads-H5 下降 60.0%");
-    expect(down.split("\n").at(-1)).toBe("  · 首充下降是因为 Google Ads-H5 下降 60.0%");
-  });
-});
-
 describe("取数", () => {
   beforeEach(() => mocks.prisma.$queryRawUnsafe.mockReset());
   const dates = [...listDates({ from: "2026-11-01", to: "2026-11-22" }), ...listDates({ from: "2026-12-01", to: "2026-12-22" })];
@@ -272,13 +282,36 @@ describe("取数", () => {
 
   it("数据齐全时出图；任一来源缺日期时报错并给出补数命令", async () => {
     mocks.prisma.$queryRawUnsafe.mockResolvedValueOnce(adjust).mockResolvedValueOnce(google);
-    expect((await loadChannelOverview("2026-12-22")).rows).toHaveLength(10);
+    expect((await loadChannelOverview("2026-12-22")).rows).toHaveLength(11);
     // 回看 60 天早于上月 1 号时，取更早的一天
-    expect(mocks.prisma.$queryRawUnsafe.mock.calls[0]!.slice(1)).toEqual(["2026-10-24", "2026-12-22"]);
+    expect(mocks.prisma.$queryRawUnsafe.mock.calls[0]!.slice(1)).toEqual(["2026-10-24", "2026-12-22", "PT Gaming"]);
+
+    // Google Ads 只取本项目的客户账号与转化动作
+    expect(mocks.prisma.$queryRawUnsafe.mock.calls[1]!.at(-1)).toEqual(["9418580384", "5815843411", "2496010497"]);
+    mocks.prisma.$queryRawUnsafe.mockClear().mockResolvedValueOnce(adjust).mockResolvedValueOnce(google);
+    const nustar = await loadChannelOverview("2026-12-22", "Nustar");
+    expect(nustar).toMatchObject({ project: "Nustar", h5Missing: false });
+    expect(nustar.rows.map((r) => r.label)).toEqual(["Paid", "Google Ads-H5", "Organic", "Total"]);
+    expect(mocks.prisma.$queryRawUnsafe.mock.calls[0]!.at(-1)).toBe("Nustar");
+    expect(mocks.prisma.$queryRawUnsafe.mock.calls[1]!.slice(3)).toEqual([[], ["Regist"], ["Firstdeposit"], ["3858134141"]]);
 
     mocks.prisma.$queryRawUnsafe.mockResolvedValueOnce(adjust.slice(0, -1)).mockResolvedValueOnce(google);
     await expect(loadChannelOverview("2026-12-22")).rejects.toThrow(/Adjust 应用包日表 缺 1 天数据.*--app-only/);
     mocks.prisma.$queryRawUnsafe.mockResolvedValueOnce(adjust).mockResolvedValueOnce(google.slice(0, -1));
     await expect(loadChannelOverview("2026-12-22")).rejects.toThrow(/Google Ads 事件表 缺 1 天数据/);
+  });
+
+  it("其他项目：本项目没投放的日期不算缺，昨日突然没有时标记；所有账号都没有则为未同步，报错", async () => {
+    const all = dates.map((statDate) => ({ statDate }));
+    const load = (rows: typeof google, synced: typeof all) => {
+      mocks.prisma.$queryRawUnsafe.mockReset().mockResolvedValueOnce(adjust).mockResolvedValueOnce(rows).mockResolvedValueOnce(synced);
+      return loadChannelOverview("2026-12-22", "Hann");
+    };
+    expect((await load(google.slice(5), all)).h5Missing).toBe(false);
+    expect((await load(google.slice(0, -1), all)).h5Missing).toBe(true);
+    const none = await load([], all); // 没有投放（如 Okada）：不显示该行
+    expect(none.h5Missing).toBe(false);
+    expect(none.rows.map((r) => r.label)).not.toContain("Google Ads-H5");
+    await expect(load(google.slice(0, -1), all.slice(0, -1))).rejects.toThrow(/Google Ads 事件表 缺 1 天数据/);
   });
 });

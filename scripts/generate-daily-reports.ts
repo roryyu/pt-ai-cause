@@ -1,11 +1,12 @@
 /**
  * 生成投放日报到本地（CLI 入口，不发送）
  *
- * 运行：npx tsx scripts/generate-daily-reports.ts [--date YYYY-MM-DD] [--out 目录] [--google]
+ * 运行：npx tsx scripts/generate-daily-reports.ts [--date YYYY-MM-DD] [--project 项目] [--out 目录] [--google]
  *   --date    统计截止日（默认 UTC+8 的昨天）
+ *   --project 只生成该项目（默认六个项目都生成）
  *   --out     输出目录（默认 .reports/，已被 gitignore 忽略）
  *   --google  改为生成 Google Ads 近 14 天日报 PDF（2026-12-23 起不再随 Lark 发送，仅供本地查看）
- * 产物：详细数据 channel-detail-<date>.pdf 与总体情况图 channel-overview-<date>.png；
+ * 产物：每个项目的详细数据 <项目>-channel-detail-<date>.pdf 与总体情况图 <项目>-channel-overview-<date>.png；
  *      --google 时为 google-ads-daily-<date>.pdf
  * 发送到 Lark 见 scripts/send-daily-reports.ts。
  */
@@ -42,10 +43,16 @@ try {
     await save({ fileName: `google-ads-daily-${endDate}.pdf`, data: data! });
   } else {
     const { buildDailyReport } = await import("../lib/server/reports/daily-report-delivery");
-    const report = await buildDailyReport(endDate, { log: console.log });
-    await save(report.pdf);
-    if (report.image) await save(report.image);
-    console.log(report.summary);
+    const { ADJUST_PROJECTS } = await import("../lib/server/integrations/adjust-projects");
+    const only = argOf("--project");
+    const projects = ADJUST_PROJECTS.filter((p) => !only || p === only);
+    if (!projects.length) throw new Error(`--project 无效：${only}，可选 ${ADJUST_PROJECTS.join("、")}`);
+    for (const project of projects) {
+      const report = await buildDailyReport(endDate, project, { log: console.log });
+      await save(report.pdf);
+      if (report.image) await save(report.image);
+      console.log(`【${project}】${report.summary}\n`);
+    }
   }
   process.exit(0);
 } catch (err) {

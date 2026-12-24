@@ -29,11 +29,11 @@ export interface ReportSummary {
 /** 模型调用函数（可注入，便于测试） */
 export type CompleteFn = (system: string, user: string, signal: AbortSignal) => Promise<string>;
 
-/** 默认经统一模型网关调用；按需导入，避免仅渲染 / 测试时触发网关环境变量校验 */
-const defaultComplete: CompleteFn = async (system, user, signal) => {
+/** 综述用的模型调用：默认经统一模型网关；按需导入，避免仅渲染 / 测试时触发网关环境变量校验 */
+export const completeSummary: CompleteFn = async (system, user, signal) => {
   const { chatCompletion, withModelRequestSignal } = await import("@/lib/server/model-gateway");
   return withModelRequestSignal(signal, () =>
-    chatCompletion([{ role: "system", content: system }, { role: "user", content: user }], { maxTokens: 2048 }));
+    chatCompletion([{ role: "system", content: system }, { role: "user", content: user }], { maxTokens: 4096 }));
 };
 
 const int = (v: number) => Math.round(v).toLocaleString("en-US");
@@ -116,7 +116,7 @@ export async function summarizeReport(
   title: string,
   r: DailyReport,
   layout: SummaryLayout,
-  complete: CompleteFn = defaultComplete,
+  complete: CompleteFn = completeSummary,
   timeoutMs = SUMMARY_TIMEOUT_MS,
 ): Promise<ReportSummary> {
   const fallback = (reason: string): ReportSummary => ({ text: ruleSummary(r, layout), source: "rule", reason });

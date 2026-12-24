@@ -71,7 +71,7 @@ export async function GET(request: Request) {
               protocol: s.apiConfig.protocol,
               authType: s.apiConfig.authType,
               ...(s.apiConfig.protocol === "ga4" ? { propertyId: s.apiConfig.propertyId } : {}),
-              ...(s.apiConfig.protocol === "google_ads" ? { customerId: s.apiConfig.customerId, loginCustomerId: s.apiConfig.loginCustomerId, ...(s.apiConfig.loginCustomerIds ? { loginCustomerIds: s.apiConfig.loginCustomerIds } : {}) } : {}),
+              ...(s.apiConfig.protocol === "google_ads" ? { customerId: s.apiConfig.customerId, loginCustomerId: s.apiConfig.loginCustomerId, ...(s.apiConfig.loginCustomerIds ? { loginCustomerIds: s.apiConfig.loginCustomerIds } : {}), ...(s.apiConfig.directCustomerIds ? { directCustomerIds: s.apiConfig.directCustomerIds } : {}) } : {}),
               authConfigured: s.apiConfig.protocol === "ga4" || s.apiConfig.protocol === "google_ads"
                 ? null // ADC 可以来自工作负载身份；不能根据环境变量是否存在断言可用性。
                 : s.apiConfig.authType === "none" || Boolean(s.apiConfig.authToken),

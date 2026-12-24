@@ -10,6 +10,8 @@
  *     与项目既有 Register-s2s / Firstdeposit-s2s 口径一致），动作映射见 REPORT_EVENT_MAP
  */
 import { prisma } from "@/lib/db";
+import { PT_GAMING } from "@/lib/server/integrations/adjust-projects";
+import { GOOGLE_ADS_PROJECTS } from "@/lib/server/integrations/google-ads-projects";
 import {
   assembleDailyReport,
   computeWindows,
@@ -27,11 +29,7 @@ export { computeWindows, yesterdayUtc8 } from "./daily-report-core";
  * - 注册 / 首充：S2S 动作 + iOS 计划的 GA4 动作；iOS 计划另有一组 Firebase 同义动作
  *   （event_register 等），与 GA4 动作重复计数，故不纳入
  */
-export const REPORT_EVENT_MAP = {
-  installAliases: ["下载"],
-  registerActions: ["Register-s2s", "iOS sign_up <>Register"],
-  firstDepositActions: ["Firstdeposit-s2s", "iOS ecommerce_purchase <> FirstDeposit"],
-} as const;
+export const REPORT_EVENT_MAP = GOOGLE_ADS_PROJECTS[PT_GAMING];
 
 /** 渠道类型简称（明细表副标题） */
 const CHANNEL_LABELS: Record<string, string> = {
@@ -58,7 +56,7 @@ type FactRaw = Omit<ReportFact, "key"> & { customerId: string; campaignId: strin
 /** 账户 + Campaign ID 组成报表内唯一键（不同账户可能同名） */
 export const campaignKey = (customerId: string, campaignId: string) => `${customerId}|${campaignId}`;
 
-/** 从库中取数并组装报表 */
+/** 从库中取数并组装报表（只含 PT Gaming 的客户账号） */
 export async function loadGoogleAdsDailyReport(endDate: string): Promise<GoogleAdsDailyReport> {
   const { current, previous } = computeWindows(endDate);
 
@@ -70,12 +68,13 @@ export async function loadGoogleAdsDailyReport(endDate: string): Promise<GoogleA
                 customer_id AS "customerId", campaign_id AS "campaignId", campaign_name AS "campaignName",
                 advertising_channel_type AS "channelType", currency_code AS "currencyCode", campaign_status
            FROM data.google_ads_daily_metrics
-          WHERE stat_date BETWEEN $1::date AND $2::date
+          WHERE stat_date BETWEEN $1::date AND $2::date AND customer_id = ANY($3::text[])
           ORDER BY customer_id, campaign_id, stat_date DESC
        ) latest
       WHERE campaign_status = 'ENABLED'`,
     current.from,
     current.to,
+    [...REPORT_EVENT_MAP.customerIds],
   );
 
   // 两个窗口的逐日花费 + 事件（按 Campaign×日）
@@ -83,7 +82,7 @@ export async function loadGoogleAdsDailyReport(endDate: string): Promise<GoogleA
     `WITH cost AS (
        SELECT stat_date, customer_id, campaign_id, SUM(cost)::float8 AS cost
          FROM data.google_ads_daily_metrics
-        WHERE stat_date BETWEEN $1::date AND $2::date
+        WHERE stat_date BETWEEN $1::date AND $2::date AND customer_id = ANY($6::text[])
         GROUP BY 1, 2, 3
      ), ev AS (
        SELECT stat_date, customer_id, campaign_id,
@@ -91,7 +90,7 @@ export async function loadGoogleAdsDailyReport(endDate: string): Promise<GoogleA
               COALESCE(SUM(all_conversions) FILTER (WHERE action_name = ANY($4::text[])), 0)::float8 AS registers,
               COALESCE(SUM(all_conversions) FILTER (WHERE action_name = ANY($5::text[])), 0)::float8 AS "firstDeposits"
          FROM data.google_ads_daily_event_metrics
-        WHERE stat_date BETWEEN $1::date AND $2::date
+        WHERE stat_date BETWEEN $1::date AND $2::date AND customer_id = ANY($6::text[])
         GROUP BY 1, 2, 3
      )
      SELECT to_char(COALESCE(c.stat_date, e.stat_date), 'YYYY-MM-DD') AS "statDate",
@@ -108,6 +107,7 @@ export async function loadGoogleAdsDailyReport(endDate: string): Promise<GoogleA
     [...REPORT_EVENT_MAP.installAliases],
     [...REPORT_EVENT_MAP.registerActions],
     [...REPORT_EVENT_MAP.firstDepositActions],
+    [...REPORT_EVENT_MAP.customerIds],
   );
 
   const reportCampaigns: ReportCampaign[] = campaigns.map((c) => ({

@@ -107,6 +107,12 @@ describe("POST /api/v1/daily-metrics-google-info", () => {
     expect(logins.slice(1).every((l) => l === other)).toBe(true);
   });
 
+  it("直接授权的客户账号：不带经理查询", async () => {
+    sourceConfig = { protocol: "google_ads", loginCustomerId: manager, directCustomerIds: [cid] };
+    expect((await POST(req(input))).status).toBe(200);
+    expect(mocks.request.mock.calls.every(([o]) => !o.headers["login-customer-id"])).toBe(true);
+  });
+
   it("相同入参命中缓存，字段顺序与数字形式不影响命中", async () => {
     const first = await (await POST(req(input))).json();
     rows = [];

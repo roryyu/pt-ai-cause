@@ -4,7 +4,8 @@ import { env } from "@/lib/env";
 import { ApiError, handleApiError, ok, readJson, requireActor } from "@/lib/server/api-runtime";
 import { newId } from "@/lib/server/ids";
 import { normalizeRecipient } from "@/lib/server/reports/daily-report-delivery";
-import { SUBSCRIPTION_SELECT, presentSubscription } from "@/lib/server/reports/report-subscriptions";
+import { ADJUST_PROJECTS } from "@/lib/server/integrations/adjust-projects";
+import { DEFAULT_PROJECTS, ProjectsSchema, SUBSCRIPTION_SELECT, presentSubscription } from "@/lib/server/reports/report-subscriptions";
 
 export const runtime = "nodejs";
 
@@ -12,12 +13,13 @@ export const runtime = "nodejs";
 const CreateSubscriptionSchema = z.object({
   email: z.string().min(1, "邮箱或群 ID 不能为空").max(254),
   name: z.string().trim().max(100).default(""),
+  projects: ProjectsSchema.default(DEFAULT_PROJECTS),
   enabled: z.boolean().default(true),
 });
 
 /**
  * GET /api/v1/report-subscriptions — 每日数据报告订阅列表
- * 附带 Lark 配置状态：larkConfigured（凭据是否齐全，决定能否「立即发送」）、scheduleEnabled（定时发送开关）
+ * 附带可选项目 projects 与 Lark 配置状态：larkConfigured（凭据是否齐全，决定能否「立即发送」）、scheduleEnabled（定时发送开关）
  */
 export async function GET(request: Request) {
   try {
@@ -25,6 +27,7 @@ export async function GET(request: Request) {
     const subscriptions = await prisma.reportSubscription.findMany({ orderBy: { createdAt: "asc" }, select: SUBSCRIPTION_SELECT });
     return ok({
       subscriptions: subscriptions.map(presentSubscription),
+      projects: ADJUST_PROJECTS,
       larkConfigured: Boolean(env.LARK_APP_ID && env.LARK_APP_SECRET),
       scheduleEnabled: env.LARK_REPORT_ENABLED,
     });
@@ -50,6 +53,7 @@ export async function POST(request: Request) {
         id: newId("report_sub"),
         email,
         name: input.name,
+        projects: input.projects,
         enabled: input.enabled,
         createdBy: actor.id,
       },

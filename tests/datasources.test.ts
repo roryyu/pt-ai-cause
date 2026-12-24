@@ -298,6 +298,14 @@ describe("更新数据源认证配置 PUT /api/v1/datasources/[id]", () => {
     expect(vi.mocked(prisma.dataSource.update).mock.calls[2]![0].data.config).toEqual(googleAdsSourceConfig("1234567890"));
   });
 
+  it("Google Ads 直接授权的客户账号：页面保存时始终保留", async () => {
+    const config = googleAdsSourceConfig("1234567890", "3352470562", [], ["884-272-8584", "8842728584", "6395770141"]);
+    expect(config.directCustomerIds).toEqual(["8842728584", "6395770141"]);
+    vi.mocked(prisma.dataSource.findUnique).mockResolvedValue({ ...apiRecord, config } as never);
+    expect((await put(apiRecord.id, { loginCustomerId: "" })).status).toBe(200);
+    expect(vi.mocked(prisma.dataSource.update).mock.calls[0]![0].data.config).toMatchObject({ directCustomerIds: ["8842728584", "6395770141"] });
+  });
+
   it.each([{ endpoint: "https://evil.test" }, { authToken: "test" }, { protocol: "rest" }, { propertyId: "123" }])("Google Ads 拒绝改写受限配置 %j", async (body) => {
     vi.mocked(prisma.dataSource.findUnique).mockResolvedValue({ ...apiRecord, config: googleAdsSourceConfig() } as never);
     expect((await put(apiRecord.id, body)).status).toBe(400);

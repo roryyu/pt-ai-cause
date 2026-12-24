@@ -158,7 +158,7 @@ describe("取数 SQL", () => {
     const [sql1, ...p1] = mocks.prisma.$queryRawUnsafe.mock.calls[0]!;
     expect(sql1).toContain("DISTINCT ON (customer_id, campaign_id)");
     expect(sql1).toContain("campaign_status = 'ENABLED'");
-    expect(p1).toEqual(["2026-11-30", "2026-12-13"]);
+    expect(p1).toEqual(["2026-11-30", "2026-12-13", ["9418580384", "5815843411", "2496010497"]]); // 只取 PT Gaming 的账号
     const [sql2, ...p2] = mocks.prisma.$queryRawUnsafe.mock.calls[1]!;
     expect(sql2).toContain("SUM(all_conversions) FILTER (WHERE action_aliasname = ANY($3::text[]))");
     expect(sql2).toContain("FULL JOIN ev");
@@ -168,6 +168,7 @@ describe("取数 SQL", () => {
       [...REPORT_EVENT_MAP.installAliases],
       [...REPORT_EVENT_MAP.registerActions],
       [...REPORT_EVENT_MAP.firstDepositActions],
+      [...REPORT_EVENT_MAP.customerIds],
     ]);
     expect(renderGoogleAdsDailyReportHtml(r)).toContain("Google Ads 投放日报");
   });

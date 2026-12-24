@@ -48,6 +48,7 @@ function parseCustomConfig(
     const configured = api.protocol === "google_ads"
       ? api.endpoint === GOOGLE_ADS_ENDPOINT && api.authType === "adc" && GoogleAdsCustomerIdSchema.optional().safeParse(api.customerId).success && GoogleAdsCustomerIdSchema.optional().safeParse(api.loginCustomerId).success
         && GoogleAdsCustomerIdSchema.array().optional().safeParse(api.loginCustomerIds).success
+        && GoogleAdsCustomerIdSchema.array().optional().safeParse(api.directCustomerIds).success
       : api.protocol === "ga4" ? Ga4PropertyIdSchema.safeParse(api.propertyId).success : Boolean(api.endpoint);
     return { apiConfig: api, status: configured ? "active" : "misconfigured" };
   }

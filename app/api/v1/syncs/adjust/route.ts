@@ -20,7 +20,7 @@ const SyncAdjustSchema = z
     from: z.string().regex(ISO_DATE).optional(),
     /** 绝对区间止（YYYY-MM-DD，含端点）；须与 from 同时提供 */
     to: z.string().regex(ISO_DATE).optional(),
-    /** 清空重建：DROP 后按最新 5 维 DDL 重建再回补（PK 变更/全量重同步用，默认 false 走幂等 upsert） */
+    /** 清空重建：DROP 主表后按最新 DDL 重建再回补（所有项目的历史都会清空，默认 false 按项目×日替换） */
     reset: z.boolean().optional(),
     /** 只同步应用包日表 data.adjust_daily_app_metrics（首次上线回补用） */
     appOnly: z.boolean().optional(),

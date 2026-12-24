@@ -25,6 +25,8 @@ export interface ApiSourceConfig {
   loginCustomerId?: string;
   /** Google Ads 同步的全部经理账户（多经理时，含 loginCustomerId） */
   loginCustomerIds?: string[];
+  /** Google Ads 直接授权的客户账号（不在经理账户下） */
+  directCustomerIds?: string[];
   authType: "none" | "bearer" | "api_key" | "basic" | "adc";
   /** GA4 数字属性 ID；认证由服务端 ADC 提供 */
   propertyId?: string;

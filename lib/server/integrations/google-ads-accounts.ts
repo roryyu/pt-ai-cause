@@ -1,7 +1,7 @@
 import { prisma } from "@/lib/db";
 import { ApiError } from "@/lib/server/api-error";
-import { GoogleAdsCustomerIdSchema, googleAdsManagerIds } from "@/lib/server/connectors/google-ads";
-import { GoogleAdsSyncConfigError, googleAdsSearch, mergeManagerAccounts, selectSyncAccounts } from "./google-ads-sync";
+import { GoogleAdsCustomerIdSchema, googleAdsDirectIds, googleAdsManagerIds } from "@/lib/server/connectors/google-ads";
+import { GoogleAdsSyncConfigError, fetchDirectAccount, googleAdsSearch, mergeManagerAccounts, selectSyncAccounts } from "./google-ads-sync";
 
 /**
  * Google Ads 可用经理账户 / 客户账号列表（GET /api/v1/google-ads-accounts 的数据来源）。
@@ -11,6 +11,7 @@ import { GoogleAdsSyncConfigError, googleAdsSearch, mergeManagerAccounts, select
  * - 每个经理查 customer_client：level 0 行是经理自身（取经理名称），其余行经 selectSyncAccounts
  *   只留非经理、启用、合法 10 位 ID 的客户账号；
  * - 同一客户挂在多个经理下时只保留首个经理（mergeManagerAccounts，与同步实际使用的经理一致）；
+ * - 直接授权的客户账号（directCustomerIds）一并列出，managerId / managerName 为 null；
  * - 未配置经理、只配了单个 customerId 时，返回该账户，managerId / managerName 为 null。
  * 结果即「下次同步会覆盖的客户账号」。
  *
@@ -57,16 +58,17 @@ export async function fetchGoogleAdsAccounts(): Promise<GoogleAdsAccountItem[]> 
     "Google Ads", "api",
   );
   const config = (typeof sources[0]?.config === "string" ? JSON.parse(sources[0].config) : sources[0]?.config ?? {}) as {
-    customerId?: string; loginCustomerId?: string; loginCustomerIds?: string[];
+    customerId?: string; loginCustomerId?: string; loginCustomerIds?: string[]; directCustomerIds?: string[];
   };
   const managerIds = googleAdsManagerIds(config);
+  const directIds = googleAdsDirectIds(config);
   const customerId = config.customerId ? GoogleAdsCustomerIdSchema.parse(config.customerId) : undefined;
-  if (!customerId && managerIds.length === 0) {
+  if (!customerId && managerIds.length === 0 && directIds.length === 0) {
     throw new ApiError(503, "GOOGLE_ADS_NOT_CONFIGURED", "Google Ads 数据源未配置账户，请先运行 scripts/init-google-ads-source.ts");
   }
 
   try {
-    if (managerIds.length === 0) {
+    if (managerIds.length === 0 && directIds.length === 0) {
       // 单账户模式：没有经理，返回配置的客户账号本身
       const rows = await googleAdsSearch(customerId!, undefined, "SELECT customer.id, customer.descriptive_name FROM customer LIMIT 1");
       const c = rows[0]?.customer as { id?: string; descriptiveName?: string } | undefined;
@@ -79,6 +81,7 @@ export async function fetchGoogleAdsAccounts(): Promise<GoogleAdsAccountItem[]> 
       managerNames.set(managerId, parsed.managerName);
       groups.push(parsed.accounts);
     }
+    groups.push(await Promise.all(directIds.map((id) => fetchDirectAccount(id, googleAdsSearch))));
     return mergeManagerAccounts(groups).map((account) => ({
       customerId: account.id,
       customerName: account.name,

@@ -67,20 +67,31 @@ const ActionSchema = z.discriminatedUnion("action", [
  * Google Ads 数据源配置。
  * - loginCustomerId：默认经理账户（实时查询未指定经理时使用）
  * - loginCustomerIds：同步的全部经理账户（多经理时写入，含默认经理）；同步逐个枚举其下启用的客户账号
+ * - directCustomerIds：直接授权给服务账号的客户账号（不在经理账户下，自动发现不到），同步时不带经理直接查询
  */
-export function googleAdsSourceConfig(customerId?: string, loginCustomerId?: string, loginCustomerIds?: readonly string[]) {
+export function googleAdsSourceConfig(customerId?: string, loginCustomerId?: string, loginCustomerIds?: readonly string[], directCustomerIds?: readonly string[]) {
   const managers = googleAdsManagerIds({ loginCustomerId, loginCustomerIds });
+  const direct = googleAdsDirectIds({ directCustomerIds });
   return {
     endpoint: GOOGLE_ADS_ENDPOINT, protocol: "google_ads" as const, authType: "adc" as const,
     ...(customerId ? { customerId: GoogleAdsCustomerIdSchema.parse(customerId) } : {}),
     ...(managers[0] ? { loginCustomerId: managers[0] } : {}),
     ...(managers.length > 1 ? { loginCustomerIds: managers } : {}),
+    ...(direct.length ? { directCustomerIds: direct } : {}),
   };
 }
 
 /** 配置中的全部经理账户 ID：默认经理在前，去重并校验 10 位格式 */
 export function googleAdsManagerIds(config: { loginCustomerId?: unknown; loginCustomerIds?: unknown }): string[] {
   const list = [config.loginCustomerId, ...(Array.isArray(config.loginCustomerIds) ? config.loginCustomerIds : [])]
+    .filter((v): v is string => typeof v === "string" && v.trim() !== "")
+    .map((v) => GoogleAdsCustomerIdSchema.parse(v.replace(/-/g, "").trim()));
+  return [...new Set(list)];
+}
+
+/** 配置中直接授权的客户账号 ID：去重并校验 10 位格式 */
+export function googleAdsDirectIds(config: { directCustomerIds?: unknown }): string[] {
+  const list = (Array.isArray(config.directCustomerIds) ? config.directCustomerIds : [])
     .filter((v): v is string => typeof v === "string" && v.trim() !== "")
     .map((v) => GoogleAdsCustomerIdSchema.parse(v.replace(/-/g, "").trim()));
   return [...new Set(list)];

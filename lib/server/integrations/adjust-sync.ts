@@ -10,28 +10,34 @@
  *   Adjust 数据 T+1，每日上午拉昨日 + 默认回补 3 天覆盖修正窗口）
  *
  * 链路：
- * 1. 事件 slug 动态校验：拉 `/events` 终端比对自定义事件 slug（上游改名预警，不阻断）
- * 2. 建表（幂等；reset 时先 DROP 再按最新 5 维 DDL 重建 —— PK 变更/全量回补用）
- * 3. **按天分块**拉取 `/csv_report`（day×network×country_code×os_name×campaign_network 5 维粒度，
- *    17 个可加指标；单日 5 维实测 ~24s，故 1 天/请求，超时 90s；429/5xx 指数退避重试）
- * 4. CSV 解析（connectors/csv.ts，去 BOM + 数值推断）→ 幂等 upsert 至 data.adjust_daily_metrics
+ * 1. 事件 slug 动态校验：逐账户拉 `/events` 终端比对自定义事件 slug（上游改名预警，不阻断）
+ * 2. 建表（幂等；reset 时先 DROP 再按最新 DDL 重建 —— PK 变更/全量回补用）
+ * 3. **按账户、按天分块**拉取 `/csv_report`（day×network×country_code×os_name×campaign_network 粒度，
+ *    17 个可加指标；1 账户 1 天/请求，超时 90s；429/5xx 指数退避重试；多个请求并行）
+ * 4. CSV 解析（connectors/csv.ts，去 BOM + 数值推断）→ 归到项目 → 按项目×日整体替换 data.adjust_daily_metrics
  *    另按 day×app×network 拉取安装/注册/首存 → data.adjust_daily_app_metrics（渠道总体情况表按包名归类用）
- * 5. 挂载自定义语义模型「Adjust 投放日指标」（cause.semantic_models，17 指标/5 维）
+ * 5. 挂载自定义语义模型「Adjust 投放日指标」（cause.semantic_models，17 指标/6 维）
  * 6. 补录 Adjust 口径指标定义（cause.metrics，含派生率 formula 目录，ON CONFLICT 幂等）
  *
  * 依赖 .env：ADJUST_API_TOKEN（必填）、DATABASE_URL、
  *           ADJUST_RS_API_BASE_URL（可选）、ADJUST_RS_UTC_OFFSET（可选，缺省 +08:00）
+ * 账户与项目：三个账户、六个项目，定义见 adjust-projects.ts；两张表都以 project 列区分。
+ * 归因口径：首次归因（attribution_source=first），与 Adjust 管理端报表一致。上游缺省为动态归因，
+ *          会把再归因用户的注册、首存等算到再归因来源；安装数两种口径相同（2026-12-24 起统一为首次归因）。
  * 同步范围：全量 network（不按计划名过滤）。Adjust 是全渠道归因平台，Google Ads 之外的
  *          厂商商店、程序化、自然量、web 等渠道都要落库（2026-12-14 起取消 decision.campaigns 白名单）；
  *          同步本身不受 ADJUST_QUERY_CACHE_ENABLED 门控
  *          （该开关仍管查询缓存/分解落库/本地 SQL 守卫，行为不变）。
- * 幂等：重复执行为 upsert / 先删后插，可安全重跑；单日失败不阻断整批回补（记 warning 续跑）。
+ * 幂等：按项目×日先删后插（同一事务），可安全重跑，上游修正后消失的行不会残留；单日失败不阻断整批回补（记 warning 续跑）。
  */
 import { prisma } from "@/lib/db";
 import { env } from "@/lib/env";
 import { parseCsvTable, csvTableToObjects } from "@/lib/server/connectors/csv";
 import { computeBackoffMs } from "@/lib/server/connectors/api-cache";
 import { parseRetryAfterMs } from "@/lib/server/connectors/api";
+import {
+  ADJUST_ACCOUNTS, extraEventSlugs, isMultiProject, metricValue, projectOfApp, type AdjustAccount,
+} from "@/lib/server/integrations/adjust-projects";
 
 /**
  * Adjust 上游指标 slug（17 个可加指标）——经活体 API 探活确认本账号有数：
@@ -49,10 +55,16 @@ export const ADJUST_METRIC_COLUMNS = [
   "cost", "adjust_cost", "network_cost",
 ] as const;
 
-/** 同步粒度维度（上游 slug）：day×network×country_code×os_name×campaign_network（5 维主键） */
+/** 同步粒度维度（上游 slug）：day×network×country_code×os_name×campaign_network（与 project 共同构成主键） */
 export const ADJUST_DIMENSION_COLUMNS = [
   "day", "network", "country_code", "os_name", "campaign_network",
 ] as const;
+
+/** 归因口径：首次归因，与 Adjust 管理端报表一致（上游缺省 dynamic） */
+export const ATTRIBUTION_SOURCE = "first";
+
+/** 同时进行的请求数：单个请求 5~25 秒，并行缩短回补时间；远低于官方 50 req/s 限制 */
+const CONCURRENCY = 4;
 
 /** 缺省报告时区：与本地经营数据（UTC+8）对齐，避免跨日错位 */
 export const DEFAULT_UTC_OFFSET = "+08:00";
@@ -63,7 +75,7 @@ const REQUEST_TIMEOUT_MS = 90_000;
 const MAX_RETRIES = 3;
 
 /**
- * 本地列 ← 上游 slug + 落库转换（顺序 = INSERT 列顺序：5 维在前、17 指标在后）。
+ * 本地列 ← 上游 slug + 落库转换（顺序 = INSERT 列顺序：5 维在前、17 指标在后；project 列另加在最前）。
  * dim=文本主键，int=BIGINT 计数（Math.round），num=NUMERIC 花费（原样）。
  */
 const COLUMN_SOURCES: ReadonlyArray<{ col: string; slug: string; kind: "dim" | "int" | "num" }> = [
@@ -90,9 +102,9 @@ const COLUMN_SOURCES: ReadonlyArray<{ col: string; slug: string; kind: "dim" | "
   { col: "adjust_cost", slug: "adjust_cost", kind: "num" },
   { col: "network_cost", slug: "network_cost", kind: "num" },
 ];
-/** 主键维度列数（前 5 列为 ON CONFLICT 目标） */
-const DIM_COUNT = 5;
-const INSERT_COLS = COLUMN_SOURCES.map((c) => c.col);
+/** 主键列数（project + 5 维，为 ON CONFLICT 目标） */
+const KEY_COUNT = 6;
+const INSERT_COLS = ["project", ...COLUMN_SOURCES.map((c) => c.col)];
 const BATCH = 400;
 
 /** 同步配置错误（凭证缺失等，调用方映射为 503） */
@@ -112,7 +124,7 @@ export interface AdjustSyncOptions {
   to?: string;
   /** 覆盖缺省时区（一般留空走 ADJUST_RS_UTC_OFFSET） */
   utcOffset?: string;
-  /** 清空重建：DROP TABLE 后按最新 5 维 DDL 重建再回补（PK 变更/全量重同步用） */
+  /** 清空重建：DROP TABLE 后按最新 DDL 重建再回补（所有项目的历史都会清空） */
   reset?: boolean;
   /** 只同步应用包日表（data.adjust_daily_app_metrics），跳过 5 维主表与语义层；首次上线回补用 */
   appOnly?: boolean;
@@ -125,13 +137,13 @@ export interface AdjustSyncResult {
   /** 整体回补窗口（相对 -Nd:-1d 或绝对 from:to） */
   datePeriod: string;
   utcOffset: string;
-  /** 本次 upsert 行数（各分块累加） */
+  /** 本次写入行数（各分块累加） */
   upserted: number;
   /** 应用包日表（data.adjust_daily_app_metrics）本次 upsert 行数 */
   appUpserted: number;
-  /** 分块（天）总数 */
+  /** 分块（账户×天）总数 */
   chunks: number;
-  /** 重试后仍失败、已跳过的分块（可单独重跑） */
+  /** 重试后仍失败、已跳过的分块，形如「PhilWeb 2026-12-22:2026-12-22」（按日期重跑即可） */
   failedDays: string[];
   /** 204（区间无数据）等合法跳过原因 */
   skipped?: string;
@@ -168,18 +180,20 @@ export function parseEventIds(body: string): string[] {
   return [...new Set(body.match(/\b[a-z][a-z0-9]+\b/g) ?? [])];
 }
 
-/** 组装单个分块的 /csv_report 请求参数（维度/指标/区间/时区/排序；全量 network，不加计划名过滤）。
- * metrics 用上游 slug（经 COLUMN_SOURCES 映射，当前本地列名与上游 slug 一致）。 */
-export function buildSyncReportParams(datePeriod: string, utcOffset: string): Record<string, string> {
+/** 组装单个分块的 /csv_report 请求参数（维度/指标/区间/时区/归因口径/排序；全量 network，不加计划名过滤）。
+ * metrics 用上游 slug（经 COLUMN_SOURCES 映射）；多项目账户加 app 维度，落库前按项目汇总。 */
+export function buildSyncReportParams(
+  datePeriod: string, utcOffset: string, account: AdjustAccount = ADJUST_ACCOUNTS[0]!,
+): Record<string, string> {
   const upstreamMetrics = COLUMN_SOURCES.filter((c) => c.kind !== "dim").map((c) => c.slug);
-  const params: Record<string, string> = {
-    dimensions: ADJUST_DIMENSION_COLUMNS.join(","),
-    metrics: upstreamMetrics.join(","),
+  return {
+    dimensions: [...ADJUST_DIMENSION_COLUMNS, ...(isMultiProject(account) ? ["app"] : [])].join(","),
+    metrics: [...upstreamMetrics, ...extraEventSlugs(account)].join(","),
     date_period: datePeriod,
     utc_offset: utcOffset,
+    attribution_source: ATTRIBUTION_SOURCE,
     sort: "-installs",
   };
-  return params;
 }
 
 /**
@@ -223,24 +237,57 @@ export function buildDateRangeChunks(from: string, to: string): string[] {
   return chunks;
 }
 
-/** CSV 记录 → 按 COLUMN_SOURCES 顺序的落库值数组（维度取字符串，计数四舍五入，花费原样） */
-function recordToValues(record: Record<string, unknown>): unknown[] {
-  return COLUMN_SOURCES.map(({ slug, kind }) => {
-    const raw = record[slug];
-    if (kind === "dim") return String(raw ?? "");
-    const n = Number(raw ?? 0);
-    const v = Number.isFinite(n) ? n : 0;
-    return kind === "int" ? Math.round(v) : v;
-  });
+const toNumber = (v: unknown): number => {
+  const n = Number(v ?? 0);
+  return Number.isFinite(n) ? n : 0;
+};
+
+/**
+ * CSV 记录 → 落库行（INSERT_COLS 顺序：project、5 维、17 指标；维度取字符串，计数四舍五入，花费原样）。
+ * 多项目账户的同一主键会按应用拆成多行，这里合并；认不出项目的应用不落库，记入 unknownApps。
+ */
+export function toProjectRows(
+  records: Record<string, unknown>[], account: AdjustAccount,
+): { rows: unknown[][]; unknownApps: string[] } {
+  const merged = new Map<string, { key: string[]; sums: number[] }>();
+  const unknownApps = new Set<string>();
+  const dims = COLUMN_SOURCES.filter((c) => c.kind === "dim");
+  const metrics = COLUMN_SOURCES.filter((c) => c.kind !== "dim");
+  for (const r of records) {
+    const app = String(r["app"] ?? "");
+    const project = projectOfApp(account, app);
+    if (!project) {
+      unknownApps.add(app);
+      continue;
+    }
+    const key = [project, ...dims.map((d) => String(r[d.slug] ?? ""))];
+    const id = JSON.stringify(key);
+    let row = merged.get(id);
+    if (!row) merged.set(id, (row = { key, sums: metrics.map(() => 0) }));
+    metrics.forEach((m, i) => { row.sums[i]! += toNumber(metricValue(r, project, m.slug)); });
+  }
+  return {
+    rows: [...merged.values()].map(({ key, sums }) => [...key, ...sums.map((v, i) => (metrics[i]!.kind === "int" ? Math.round(v) : v))]),
+    unknownApps: [...unknownApps].sort(),
+  };
 }
 
 // ─── HTTP（直连 fetch：不经连接器 200KB 截断，批量同步场景） ───────────────────
 
-async function fetchWithTimeout(url: URL, token: string): Promise<Response> {
+/** 访问某个账户的凭证 */
+interface AccountAuth {
+  token: string;
+  account: AdjustAccount;
+}
+
+async function fetchWithTimeout(url: URL, auth: AccountAuth): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    return await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    return await fetch(url, {
+      headers: { Authorization: `Bearer ${auth.token}`, "X-Account-ID": auth.account.id },
+      signal: controller.signal,
+    });
   } finally {
     clearTimeout(timer);
   }
@@ -261,7 +308,7 @@ function networkErrorMessage(error: unknown): string {
  * 优先遵循 Retry-After；官方速率限制 50 req/s 突发 100，超限返回 429。
  * 重试耗尽后：HTTP 响应（含 4xx/5xx）原样返回交调用方判定；网络异常则抛出（带 cause）。
  */
-async function rsFetch(base: string, path: string, params: Record<string, string>, token: string): Promise<Response> {
+async function rsFetch(base: string, path: string, params: Record<string, string>, auth: AccountAuth): Promise<Response> {
   const url = new URL(`${base}/${path}`);
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   let lastErr: unknown;
@@ -271,7 +318,7 @@ async function rsFetch(base: string, path: string, params: Record<string, string
       await new Promise((resolve) => setTimeout(resolve, computeBackoffMs(attempt - 1, retryAfterMs)));
     }
     try {
-      const res = await fetchWithTimeout(url, token);
+      const res = await fetchWithTimeout(url, auth);
       if ((res.status === 429 || res.status >= 500) && attempt < MAX_RETRIES) {
         retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
         continue;
@@ -284,12 +331,61 @@ async function rsFetch(base: string, path: string, params: Record<string, string
   throw new Error(`请求 ${path} 失败（已重试 ${MAX_RETRIES} 次）：${networkErrorMessage(lastErr)}`);
 }
 
-// ─── 落库（建表 + 批量 upsert） ────────────────────────────────────────────────
+/** 限定并发执行，结果按入参顺序返回 */
+async function mapPool<T, R>(items: readonly T[], fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  }));
+  return out;
+}
 
-/** 幂等建表：5 维主键 + 17 指标列（计数 BIGINT、花费 NUMERIC）；已存在则跳过，存量表补 reinstalls 列 */
+// ─── 落库（建表 + 按项目×日替换） ──────────────────────────────────────────────
+
+/**
+ * 整体替换某账户下返回数据所含日期的行：同一事务内先删后插。
+ * 只覆盖写会留下上游修正（或换归因口径）后已不存在的行；无数据时不删除。
+ */
+async function replaceRows(opts: {
+  table: string; columns: string[]; keyCount: number; dateIndex: number; account: AdjustAccount; rows: unknown[][];
+}): Promise<number> {
+  const { table, columns, keyCount, dateIndex, account, rows } = opts;
+  if (rows.length === 0) return 0;
+  const days = [...new Set(rows.map((r) => String(r[dateIndex])))];
+  const updateSet = [...columns.slice(keyCount).map((c) => `${c} = EXCLUDED.${c}`), "synced_at = now()"].join(", ");
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe(
+      `DELETE FROM ${table} WHERE project = ANY($1::text[]) AND stat_date = ANY($2::date[])`,
+      account.projects.map((p) => p.project), days,
+    );
+    let written = 0;
+    for (let i = 0; i < rows.length; i += BATCH) {
+      const chunk = rows.slice(i, i + BATCH);
+      const placeholders = chunk
+        .map((_, ri) => `(${columns.map((c, ci) => `$${ri * columns.length + ci + 1}${c === "stat_date" ? "::date" : ""}`).join(",")}, now())`)
+        .join(",");
+      // 保留 ON CONFLICT：定时任务与手动重跑撞在一起时互相覆盖而不报错
+      written += await tx.$executeRawUnsafe(
+        `INSERT INTO ${table} (${columns.join(", ")}, synced_at)
+         VALUES ${placeholders}
+         ON CONFLICT (${columns.slice(0, keyCount).join(", ")}) DO UPDATE SET ${updateSet}`,
+        ...chunk.flat(),
+      );
+    }
+    return written;
+  }, { maxWait: 30_000, timeout: 120_000 });
+}
+
+/** 幂等建表：project + 5 维主键 + 17 指标列（计数 BIGINT、花费 NUMERIC）；已存在则跳过，存量表补 reinstalls 列。
+ * 存量表的 project 列与主键由迁移 20261224100000_adjust_tables_project 处理 */
 async function ensureTable(): Promise<void> {
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS data.adjust_daily_metrics (
+      project              TEXT NOT NULL,
       stat_date            DATE NOT NULL,
       network              TEXT NOT NULL,
       country_code         TEXT NOT NULL,
@@ -313,7 +409,7 @@ async function ensureTable(): Promise<void> {
       adjust_cost          NUMERIC(18,4) NOT NULL DEFAULT 0,
       network_cost         NUMERIC(18,4) NOT NULL DEFAULT 0,
       synced_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
-      PRIMARY KEY (stat_date, network, country_code, os_name, campaign_network)
+      PRIMARY KEY (project, stat_date, network, country_code, os_name, campaign_network)
     )
   `);
   await prisma.$executeRawUnsafe("CREATE INDEX IF NOT EXISTS idx_adm_date ON data.adjust_daily_metrics(stat_date)");
@@ -330,45 +426,21 @@ async function ensureTable(): Promise<void> {
   await prisma.$executeRawUnsafe("ALTER TABLE data.adjust_daily_metrics ADD COLUMN IF NOT EXISTS reinstalls BIGINT NOT NULL DEFAULT 0");
 }
 
-/** 批量幂等 upsert（ON CONFLICT 5 维 DO UPDATE 全 17 指标）；返回受影响行数 */
-async function upsertRecords(records: Record<string, unknown>[]): Promise<number> {
-  const colCount = COLUMN_SOURCES.length;
-  const insertCols = [...INSERT_COLS, "synced_at"].join(", ");
-  const conflictCols = INSERT_COLS.slice(0, DIM_COUNT).join(", ");
-  const updateSet = [
-    ...INSERT_COLS.slice(DIM_COUNT).map((c) => `${c} = EXCLUDED.${c}`),
-    "synced_at = now()",
-  ].join(", ");
-  let upserted = 0;
-  for (let i = 0; i < records.length; i += BATCH) {
-    const chunk = records.slice(i, i + BATCH);
-    const values: unknown[] = [];
-    const placeholders = chunk
-      .map((_, ri) => `(${Array.from({ length: colCount }, (_, ci) => `$${ri * colCount + ci + 1}`).join(",")}, now())`)
-      .join(",");
-    for (const r of chunk) values.push(...recordToValues(r));
-    upserted += await prisma.$executeRawUnsafe(
-      `INSERT INTO data.adjust_daily_metrics (${insertCols})
-       VALUES ${placeholders}
-       ON CONFLICT (${conflictCols}) DO UPDATE SET ${updateSet}`,
-      ...values,
-    );
-  }
-  return upserted;
-}
-
 // ─── 应用包日表（day×app×network） ─────────────────────────────────────────────
 
 /** 应用包日表每次请求覆盖的天数（3 维粒度行数少，实测 52 天约 25s） */
 const APP_CHUNK_DAYS = 30;
 
 /** 应用包日表请求参数 */
-export function buildAppReportParams(datePeriod: string, utcOffset: string): Record<string, string> {
+export function buildAppReportParams(
+  datePeriod: string, utcOffset: string, account: AdjustAccount = ADJUST_ACCOUNTS[0]!,
+): Record<string, string> {
   return {
     dimensions: "day,app,network",
-    metrics: "installs,register_events,firstdeposit_events",
+    metrics: ["installs", "register_events", "firstdeposit_events", ...extraEventSlugs(account)].join(","),
     date_period: datePeriod,
     utc_offset: utcOffset,
+    attribution_source: ATTRIBUTION_SOURCE,
   };
 }
 
@@ -382,10 +454,11 @@ export function mergeDayChunks(chunks: string[], size = APP_CHUNK_DAYS): string[
   return out;
 }
 
-/** 幂等建表（与迁移 20261223100000_adjust_daily_app_metrics 一致） */
+/** 幂等建表（与迁移 20261223100000_adjust_daily_app_metrics、20261224100000_adjust_tables_project 一致） */
 async function ensureAppTable(): Promise<void> {
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS data.adjust_daily_app_metrics (
+      project           TEXT NOT NULL,
       stat_date         DATE NOT NULL,
       app               TEXT NOT NULL,
       network           TEXT NOT NULL,
@@ -393,64 +466,104 @@ async function ensureAppTable(): Promise<void> {
       register_cnt      BIGINT NOT NULL DEFAULT 0,
       first_deposit_cnt BIGINT NOT NULL DEFAULT 0,
       synced_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-      PRIMARY KEY (stat_date, app, network)
+      PRIMARY KEY (project, stat_date, app, network)
     )
   `);
 }
 
-const toCount = (v: unknown): number => {
-  const n = Number(v ?? 0);
-  return Number.isFinite(n) ? Math.round(n) : 0;
-};
-
-/** 拉取一个区间并 upsert 应用包日表，返回行数 */
-async function syncAppChunk(base: string, period: string, utcOffset: string, token: string): Promise<number> {
-  const res = await rsFetch(base, "csv_report", buildAppReportParams(period, utcOffset), token);
-  if (res.status === 204) return 0;
+/** 拉取一个账户×区间的报告；204（无数据）返回空数组，其他非 2xx 抛错 */
+async function fetchReport(base: string, params: Record<string, string>, auth: AccountAuth): Promise<Record<string, unknown>[]> {
+  const res = await rsFetch(base, "csv_report", params, auth);
+  if (res.status === 204) return [];
   if (!res.ok) throw new Error(`Adjust API HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const records = csvTableToObjects(parseCsvTable(await res.text())).filter((r) => r["day"] && r["app"] && r["network"]);
-  let n = 0;
-  for (let i = 0; i < records.length; i += BATCH) {
-    const chunk = records.slice(i, i + BATCH);
-    const placeholders = chunk
-      .map((_, ri) => `(${Array.from({ length: 6 }, (_, ci) => `$${ri * 6 + ci + 1}`).join(",")}, now())`)
-      .join(",");
-    n += await prisma.$executeRawUnsafe(
-      `INSERT INTO data.adjust_daily_app_metrics (stat_date, app, network, installs, register_cnt, first_deposit_cnt, synced_at)
-       VALUES ${placeholders}
-       ON CONFLICT (stat_date, app, network) DO UPDATE SET
-         installs = EXCLUDED.installs, register_cnt = EXCLUDED.register_cnt,
-         first_deposit_cnt = EXCLUDED.first_deposit_cnt, synced_at = now()`,
-      ...chunk.flatMap((r) => [
-        String(r["day"]), String(r["app"]), String(r["network"]),
-        toCount(r["installs"]), toCount(r["register_events"]), toCount(r["firstdeposit_events"]),
-      ]),
-    );
-  }
-  return n;
+  return csvTableToObjects(parseCsvTable(await res.text()));
 }
 
-/** 同步应用包日表；单个区间失败只告警，不影响 5 维主表 */
-async function syncAppTable(ctx: { base: string; chunks: string[]; utcOffset: string; token: string; log: (m: string) => void }) {
-  const periods = mergeDayChunks(ctx.chunks);
+interface SyncContext {
+  base: string;
+  chunks: string[];
+  utcOffset: string;
+  token: string;
+  log: (m: string) => void;
+}
+
+/** 逐账户×区间执行，单个失败只告警不阻断；认不出项目的应用汇总成一条告警 */
+async function syncChunks(
+  ctx: SyncContext, periods: string[], rerunHint: string,
+  run: (period: string, account: AdjustAccount) => Promise<{ written: number; unknownApps: string[] }>,
+): Promise<{ total: number; upserted: number; failed: string[]; warnings: string[] }> {
   const failed: string[] = [];
   const warnings: string[] = [];
-  let upserted = 0;
-  ctx.log("→ 同步 data.adjust_daily_app_metrics（日×应用包×渠道）...");
-  await ensureAppTable();
-  for (const period of periods) {
+  const unknown = new Set<string>();
+  const jobs = periods.flatMap((period) => ADJUST_ACCOUNTS.map((account) => ({ period, account })));
+  const written = await mapPool(jobs, async ({ period, account }) => {
+    const label = `${account.name} ${period}`;
     try {
-      const n = await syncAppChunk(ctx.base, period, ctx.utcOffset, ctx.token);
-      upserted += n;
-      ctx.log(`   ${period}：upsert ${n} 行`);
+      const res = await run(period, account);
+      for (const app of res.unknownApps) unknown.add(`${account.name}/${app}`);
+      ctx.log(res.written ? `   ${label}：写入 ${res.written} 行` : `   ${label}：无数据，跳过`);
+      return res.written;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      failed.push(period);
-      warnings.push(`应用包日表 ${period} 同步失败（可用 --app-only 单独重跑）：${msg}`);
-      ctx.log(`   ⚠️ ${period} 失败：${msg}`);
+      failed.push(label);
+      warnings.push(`${label} 同步失败（已跳过，${rerunHint}）：${msg}`);
+      ctx.log(`   ⚠️ ${label} 失败：${msg}`);
+      return 0;
     }
+  });
+  if (unknown.size) {
+    warnings.push(`以下应用认不出所属项目，数据未落库，请在 adjust-projects.ts 补充：${[...unknown].sort().join("、")}`);
   }
-  return { periods, upserted, failed, warnings };
+  return { total: jobs.length, upserted: written.reduce((a, b) => a + b, 0), failed, warnings };
+}
+
+const APP_COLUMNS = ["project", "stat_date", "app", "network", "installs", "register_cnt", "first_deposit_cnt"];
+
+/** 同步应用包日表；单个区间失败只告警，不影响主表 */
+async function syncAppTable(ctx: SyncContext) {
+  ctx.log("→ 同步 data.adjust_daily_app_metrics（项目×日×应用包×渠道）...");
+  await ensureAppTable();
+  return syncChunks(ctx, mergeDayChunks(ctx.chunks), "可用 --app-only 单独重跑", async (period, account) => {
+    const records = (await fetchReport(ctx.base, buildAppReportParams(period, ctx.utcOffset, account), { token: ctx.token, account }))
+      .filter((r) => r["day"] && r["app"] && r["network"]);
+    const unknownApps = new Set<string>();
+    const rows = records.flatMap((r) => {
+      const app = String(r["app"]);
+      const project = projectOfApp(account, app);
+      if (!project) {
+        unknownApps.add(app);
+        return [];
+      }
+      return [[
+        project, String(r["day"]), app, String(r["network"]),
+        ...["installs", "register_events", "firstdeposit_events"].map((slug) => Math.round(toNumber(metricValue(r, project, slug)))),
+      ]];
+    });
+    const written = await replaceRows({ table: "data.adjust_daily_app_metrics", columns: APP_COLUMNS, keyCount: 4, dateIndex: 1, account, rows });
+    return { written, unknownApps: [...unknownApps] };
+  });
+}
+
+/** 逐账户校验自定义事件是否还在（上游改名预警，不阻断同步） */
+async function checkEvents(ctx: SyncContext): Promise<string[]> {
+  const standard = ADJUST_METRIC_COLUMNS.filter((c) => c.endsWith("_events"));
+  return (await mapPool(ADJUST_ACCOUNTS, async (account) => {
+    // 报表指标 slug 约定：{事件id}_events；/events 终端返回事件 id（无 _events 后缀）
+    const required = [...standard, ...extraEventSlugs(account)].map((c) => c.slice(0, -"_events".length));
+    try {
+      const res = await rsFetch(ctx.base, "events", {}, { token: ctx.token, account });
+      if (!res.ok) return [`${account.name}：/events 终端返回 ${res.status}，本次跳过事件 slug 校验`];
+      const upstream = new Set(parseEventIds(await res.text()));
+      const missing = required.filter((id) => !upstream.has(id));
+      if (missing.length) {
+        return [`${account.name}：以下事件在 /events 终端未找到（可能已被上游改名，对应指标将同步为 0）：${missing.map((e) => `${e}_events`).join(", ")}`];
+      }
+      ctx.log(`   ${account.name} 校验通过（${required.map((e) => `${e}_events`).join(", ")}）`);
+      return [];
+    } catch (error) {
+      return [`${account.name}：/events 终端请求失败（${error instanceof Error ? error.message : String(error)}），本次跳过事件 slug 校验`];
+    }
+  })).flat();
 }
 
 // ─── 主流程 ───────────────────────────────────────────────────────────────────
@@ -471,94 +584,56 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
   const days = Math.max(1, options.days ?? 3);
   const chunks = useRange ? buildDateRangeChunks(options.from!, options.to!) : buildDayChunks(days);
   const datePeriod = useRange ? `${options.from}:${options.to}` : `-${days}d:-1d`;
+  const ctx: SyncContext = { base, chunks, utcOffset, token, log };
   const warnings: string[] = [];
 
   if (options.appOnly) {
-    const app = await syncAppTable({ base, chunks, utcOffset, token, log });
-    log(`✅ 应用包日表同步完成：upsert ${app.upserted} 行，失败 ${app.failed.length} 个区间`);
+    const app = await syncAppTable(ctx);
+    for (const warning of app.warnings) log(`⚠️ ${warning}`);
+    log(`✅ 应用包日表同步完成：写入 ${app.upserted} 行，失败 ${app.failed.length} 个区间`);
     return {
       ok: app.failed.length === 0,
       datePeriod, utcOffset, upserted: 0, appUpserted: app.upserted,
-      chunks: app.periods.length, failedDays: app.failed, warnings: app.warnings,
+      chunks: app.total, failedDays: app.failed, warnings: app.warnings,
     };
   }
 
   // ─── 1. 事件 slug 动态校验（上游改名预警，不阻断同步） ──────────────────
-  // 报表指标 slug 约定：{事件id}_events；/events 终端返回事件 id（无 _events 后缀）
   log("→ 校验自定义事件 slug（/events 终端）...");
-  const requiredEvents = ADJUST_METRIC_COLUMNS
-    .filter((c) => c.endsWith("_events"))
-    .map((c) => c.slice(0, -"_events".length));
-  try {
-    const eventsRes = await rsFetch(base, "events", {}, token);
-    if (!eventsRes.ok) {
-      warnings.push(`/events 终端返回 ${eventsRes.status}，本次跳过事件 slug 校验`);
-    } else {
-      const upstream = new Set(parseEventIds(await eventsRes.text()));
-      const missing = requiredEvents.filter((eventId) => !upstream.has(eventId));
-      if (missing.length > 0) {
-        warnings.push(
-          `以下事件在 /events 终端未找到（可能已被上游改名，对应指标将同步为 0）：${missing.map((e) => `${e}_events`).join(", ")}`,
-        );
-      } else {
-        log(`   事件 slug 校验通过（${requiredEvents.map((e) => `${e}_events`).join(", ")}）`);
-      }
-    }
-  } catch (error) {
-    warnings.push(`/events 终端请求失败（${error instanceof Error ? error.message : String(error)}），本次跳过事件 slug 校验`);
-  }
+  warnings.push(...await checkEvents(ctx));
 
-  // ─── 2. 建表（reset 时先 DROP，PK 3→5 维迁移必须重建） ───────────────────
+  // ─── 2. 建表（reset 时先 DROP） ───────────────────
   if (options.reset) {
-    log("→ reset：DROP TABLE data.adjust_daily_metrics（清空重同步，按 5 维 DDL 重建）...");
+    log("→ reset：DROP TABLE data.adjust_daily_metrics（清空重同步，按最新 DDL 重建）...");
     await prisma.$executeRawUnsafe("DROP TABLE IF EXISTS data.adjust_daily_metrics");
   }
-  log("→ 确保 data.adjust_daily_metrics 表存在（5 维主键 + 17 指标）...");
+  log("→ 确保 data.adjust_daily_metrics 表存在（project + 5 维主键 + 17 指标）...");
   await ensureTable();
 
-  // ─── 3. 按天分块拉取 CSV 报告 + upsert（单日失败不阻断整批） ──────────────
-  log(`→ 按天分块拉取 ${chunks.length} 天（${chunks[0]} … ${chunks[chunks.length - 1]}），5 维粒度 day×network×country_code×os_name×campaign_network ...`);
-  let upserted = 0;
-  const failedDays: string[] = [];
-  for (const chunk of chunks) {
-    try {
-      const reportRes = await rsFetch(base, "csv_report", buildSyncReportParams(chunk, utcOffset), token);
-      if (reportRes.status === 204) {
-        log(`   ${chunk}：204 区间无数据，跳过`);
-        continue;
-      }
-      if (!reportRes.ok) {
-        throw new Error(`Adjust API HTTP ${reportRes.status}: ${(await reportRes.text()).slice(0, 200)}`);
-      }
-      const table = parseCsvTable(await reportRes.text());
-      // 主键关键列（day/network/country_code）缺失的行剔除；os_name/campaign_network 允许空串
-      const records = csvTableToObjects(table).filter((r) => r["day"] && r["network"] && r["country_code"]);
-      if (records.length === 0) {
-        log(`   ${chunk}：无有效数据行，跳过`);
-        continue;
-      }
-      const n = await upsertRecords(records);
-      upserted += n;
-      log(`   ${chunk}：解析 ${records.length} 行，upsert ${n} 行`);
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      failedDays.push(chunk);
-      warnings.push(`分块 ${chunk} 同步失败（已跳过，可单独重跑）：${msg}`);
-      log(`   ⚠️ ${chunk} 失败：${msg}`);
-    }
-  }
+  // ─── 3. 按账户×天拉取 CSV 报告并替换（单块失败不阻断整批） ───────────────
+  log(`→ 拉取 ${ADJUST_ACCOUNTS.length} 个账户 × ${chunks.length} 天（${chunks[0]} … ${chunks[chunks.length - 1]}），粒度 day×network×country_code×os_name×campaign_network ...`);
+  const main = await syncChunks(ctx, chunks, "按日期重跑即可", async (period, account) => {
+    // 主键关键列（day/network/country_code）缺失的行剔除；os_name/campaign_network 允许空串
+    const records = (await fetchReport(base, buildSyncReportParams(period, utcOffset, account), { token, account }))
+      .filter((r) => r["day"] && r["network"] && r["country_code"]);
+    const { rows, unknownApps } = toProjectRows(records, account);
+    const written = await replaceRows({ table: "data.adjust_daily_metrics", columns: INSERT_COLS, keyCount: KEY_COUNT, dateIndex: 1, account, rows });
+    return { written, unknownApps };
+  });
+  const { upserted, failed: failedDays } = main;
+  warnings.push(...main.warnings);
 
   // 应用包日表：渠道总体情况表用，失败只告警
-  const app = await syncAppTable({ base, chunks, utcOffset, token, log });
-  warnings.push(...app.warnings);
+  const app = await syncAppTable(ctx);
+  warnings.push(...app.warnings.filter((w) => !warnings.includes(w)));
 
-  // ─── 4. 语义模型挂载（先删后插，幂等；17 指标 / 5 维） ────────────────────
+  // ─── 4. 语义模型挂载（先删后插，幂等；17 指标 / 6 维） ────────────────────
   log("→ 挂载语义模型「Adjust 投放日指标」（cause.semantic_models）...");
   const fields = {
     description:
-      "Adjust 归因平台真实投放数据：日×渠道(network)×国家(country_code)×系统(os_name)×计划(campaign_network) 5 维粒度的" +
+      "Adjust 归因平台真实投放数据（首次归因口径）：项目(project)×日×渠道(network)×国家(country_code)×系统(os_name)×计划(campaign_network) 粒度的" +
       "安装/下载/会话/自然量拆分/自定义事件/DAU/反欺诈/花费指标，由 Adjust 同步（scripts/sync-adjust-data.ts 或 " +
-      "POST /api/v1/syncs/adjust）按天分块从报告服务 API 同步（T+1）",
+      "POST /api/v1/syncs/adjust）按天分块从报告服务 API 同步（T+1）。含六个项目，不按 project 筛选时为全部项目合计",
     timeColumn: "stat_date",
     metrics: [
       // apiSlug：上游 Adjust API 的指标 slug（API 源直查时算子自动映射，与本地字段名不同时用）；同名指标缺省
@@ -581,6 +656,7 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
       { id: "network_cost", name: "渠道花费", column: "network_cost", agg: "sum", unit: "美元", description: "渠道 API 上报花费（该账号未对接，恒为 0；保留对齐官方三口径）" },
     ],
     dimensions: [
+      { id: "project", name: "项目", column: "project", description: "所属项目：PT Gaming / Nustar / Okada / FBM / Hann / NWR" },
       { id: "network", name: "投放渠道", column: "network", description: "Adjust network 名称（如 web/gadmobe-apk/Organic）" },
       { id: "country_code", name: "国家码", column: "country_code", description: "ISO 3166-1 alpha-2 小写国家码" },
       { id: "os_name", name: "操作系统", column: "os_name", description: "设备操作系统（android/ios/windows…；未知为空串）" },
@@ -653,15 +729,15 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
   log(
     `✅ 同步完成：库内 ${totalsOut?.days ?? 0} 天 / ${totalsOut?.rows ?? 0} 行 / 总安装 ${totalsOut?.installs.toLocaleString() ?? 0}` +
     ` / 总FD ${totalsOut?.firstDeposits.toLocaleString() ?? 0} / 总花费 $${(totalsOut?.cost ?? 0).toFixed(2)}` +
-    `（本次 ${chunks.length} 分块 upsert ${upserted} 行，失败 ${failedDays.length} 天）`,
+    `（本次 ${main.total} 个分块写入 ${upserted} 行，失败 ${failedDays.length} 个）`,
   );
   for (const warning of warnings) log(`⚠️ ${warning}`);
 
   const skipped = upserted === 0 && failedDays.length === 0 ? "区间无数据" : undefined;
   return {
-    ok: failedDays.length < chunks.length,
+    ok: failedDays.length < main.total,
     datePeriod, utcOffset, upserted, appUpserted: app.upserted,
-    chunks: chunks.length, failedDays,
+    chunks: main.total, failedDays,
     ...(skipped ? { skipped } : {}),
     warnings, totals: totalsOut,
   };

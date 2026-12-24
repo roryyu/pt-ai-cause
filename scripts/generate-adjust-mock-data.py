@@ -240,7 +240,7 @@ def gen_rows() -> tuple[list[tuple], int]:
 
 
 COLUMNS = (
-    "stat_date, network, country_code, os_name, campaign_network, "
+    "project, stat_date, network, country_code, os_name, campaign_network, "
     "impressions, clicks, installs, sessions, base_sessions, "
     "organic_installs, non_organic_installs, reattributions, "
     "register_cnt, first_deposit_cnt, recall_deposit_cnt, "
@@ -248,6 +248,7 @@ COLUMNS = (
 )
 
 DDL = """CREATE TABLE IF NOT EXISTS data.adjust_daily_metrics (
+    project text NOT NULL,
     stat_date date NOT NULL,
     network text NOT NULL,
     country_code text NOT NULL,
@@ -270,7 +271,7 @@ DDL = """CREATE TABLE IF NOT EXISTS data.adjust_daily_metrics (
     adjust_cost numeric(18,4) NOT NULL DEFAULT 0,
     network_cost numeric(18,4) NOT NULL DEFAULT 0,
     synced_at timestamp with time zone NOT NULL DEFAULT now(),
-    CONSTRAINT adjust_daily_metrics_pkey PRIMARY KEY (stat_date, network, country_code, os_name, campaign_network)
+    CONSTRAINT adjust_daily_metrics_pkey PRIMARY KEY (project, stat_date, network, country_code, os_name, campaign_network)
 );"""
 
 
@@ -314,7 +315,7 @@ def main() -> None:
     stmts: list[str] = []
     for i in range(0, len(rows), chunk):
         values = ",\n".join(
-            "(" + ", ".join(sql_literal(v) for v in r) + ")" for r in rows[i : i + chunk]
+            "(" + ", ".join(sql_literal(v) for v in ("PT Gaming", *r)) + ")" for r in rows[i : i + chunk]
         )
         stmts.append(f"INSERT INTO data.adjust_daily_metrics ({col_list})\nVALUES\n{values};")
     OUT_PATH.write_text(header + "\n".join(stmts) + "\n", encoding="utf-8")

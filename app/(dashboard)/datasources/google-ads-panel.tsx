@@ -26,7 +26,7 @@ export function GoogleAdsAuthHelp() {
 }
 
 export function GoogleAdsPanel({ source, onSaved }: {
-  source: { id: string; name: string; meta: { customerId?: string; loginCustomerId?: string; loginCustomerIds?: string[] } | null };
+  source: { id: string; name: string; meta: { customerId?: string; loginCustomerId?: string; loginCustomerIds?: string[]; directCustomerIds?: string[] } | null };
   onSaved: () => void;
 }) {
   const [customerId, setCustomerId] = useState(source.meta?.customerId ?? "");
@@ -128,6 +128,11 @@ export function GoogleAdsPanel({ source, onSaved }: {
       {(source.meta?.loginCustomerIds?.length ?? 0) > 1 && (
         <p className="text-xs" style={{ color: "var(--muted)" }}>
           数据同步的经理账户：{source.meta!.loginCustomerIds!.join("、")}（逐个自动发现其下启用的客户账号；上方经理 ID 为默认经理，用于实时查询）
+        </p>
+      )}
+      {(source.meta?.directCustomerIds?.length ?? 0) > 0 && (
+        <p className="text-xs" style={{ color: "var(--muted)" }}>
+          数据同步的直接授权账号：{source.meta!.directCustomerIds!.join("、")}（不在经理账户下，单独查询）
         </p>
       )}
       <div className="flex flex-wrap gap-2">

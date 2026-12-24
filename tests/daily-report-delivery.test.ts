@@ -19,6 +19,7 @@ import {
   parseRecipients,
   reportUuid,
   runDailyReportDelivery,
+  runProjectDeliveries,
   type DailyReport,
   type LarkReportClient,
   type RunDeliveryOptions,
@@ -26,6 +27,7 @@ import {
 
 const endDate = "2026-12-13";
 const report: DailyReport = {
+  project: "PT Gaming",
   endDate,
   summary: "昨日较前日：\nTotal：…",
   pdf: { fileName: "detail.pdf", data: new Uint8Array([1]) },
@@ -80,7 +82,7 @@ describe("基础函数", () => {
 
   it("文字消息：标题、综述与结尾提示，有图时提示见图", () => {
     expect(buildReportText(report, true).split("\n")).toEqual([
-      "【投放日报】数据截至 2026-12-13", "", "昨日较前日：", "Total：…", "", "渠道总体情况见下图，详细数据见 PDF。",
+      "【PT市场投放日报】2026年12月13日", "昨日较前日：", "Total：…", "", "渠道总体情况见下图，详细数据见 PDF。",
     ]);
     expect(buildReportText(report, false)).toContain("\n详细数据见下方 PDF。");
   });
@@ -89,7 +91,7 @@ describe("基础函数", () => {
 describe("发送流程", () => {
   const build = vi.fn(async () => report);
   const run = (client: LarkReportClient, recipients: string[], extra: Partial<RunDeliveryOptions> = {}) =>
-    runDailyReportDelivery({ endDate, recipients, client, markerDir: dir, backoffMs: 0, build, ...extra });
+    runDailyReportDelivery({ endDate, project: "PT Gaming", recipients, client, markerDir: dir, backoffMs: 0, build, ...extra });
   beforeEach(() => { build.mockClear(); });
 
   it("每人依次收到综述 → 图 → PDF，文件与图只上传一次；同日重跑跳过已送达的人，全部送达时不再生成", async () => {
@@ -149,16 +151,57 @@ describe("发送流程", () => {
   });
 });
 
+describe("按项目发送", () => {
+  const build = vi.fn<NonNullable<RunDeliveryOptions["build"]>>(async (_date, project) => ({ ...report, project, pdf: { ...report.pdf, fileName: `${project}.pdf` } }));
+  const run = (client: LarkReportClient, recipients: Parameters<typeof runProjectDeliveries>[0]["recipients"], extra = {}) =>
+    runProjectDeliveries({ endDate, recipients, client, markerDir: dir, backoffMs: 0, build, ...extra });
+  beforeEach(() => { build.mockClear(); });
+
+  it("每人只收到所选项目，按固定顺序；没人选的项目不生成", async () => {
+    const client = fakeClient();
+    const res = await run(client, [{ email: "a@x.com", projects: ["Nustar", "PT Gaming"] }, { email: "b@x.com", projects: ["Nustar"] }]);
+    expect(build.mock.calls.map((c) => c[1])).toEqual(["PT Gaming", "Nustar"]);
+    expect(client.sendText.mock.calls.map((c) => [c[0].email, c[0].text.split("】")[0]])).toEqual([
+      ["a@x.com", "【PT市场投放日报"], ["a@x.com", "【Nustar市场投放日报"], ["b@x.com", "【Nustar市场投放日报"],
+    ]);
+    expect(res.map((r) => [r.status, r.projects.map((p) => p.project)])).toEqual([["sent", ["PT Gaming", "Nustar"]], ["sent", ["Nustar"]]]);
+    const uuids = client.sendText.mock.calls.map((c) => c[0].uuid);
+    expect(new Set(uuids).size).toBe(3);
+  });
+
+  it("一个项目失败不影响其他项目，汇总为失败并注明项目；重跑只补发失败的项目", async () => {
+    build.mockImplementationOnce(async () => { throw new Error("缺数据"); });
+    const who = [{ email: "a@x.com", projects: ["PT Gaming", "Okada"] as const }];
+    const [first] = await run(fakeClient(), who);
+    expect(first).toMatchObject({ status: "failed", error: "PT Gaming：日报生成失败：缺数据" });
+    expect(first!.projects.map((p) => p.status)).toEqual(["failed", "sent"]);
+
+    const again = fakeClient();
+    const [second] = await run(again, who);
+    expect(second!.projects.map((p) => p.status)).toEqual(["sent", "skipped"]);
+    expect(second!.status).toBe("sent");
+    expect(again.sendText).toHaveBeenCalledTimes(1);
+  });
+
+  it("PDF 上传失败只算该项目失败，继续下一个项目", async () => {
+    const uploadFile = vi.fn<LarkReportClient["uploadFile"]>()
+      .mockRejectedValueOnce(new ApiError(400, "LARK_FILE_SIZE", "太大", false)).mockResolvedValue("key");
+    const [r] = await run(fakeClient({ uploadFile }), [{ email: "a@x.com", projects: ["PT Gaming", "NWR"] }]);
+    expect(r!.projects.map((p) => [p.project, p.status])).toEqual([["PT Gaming", "failed"], ["NWR", "sent"]]);
+  });
+});
+
 describe("取数到发送", () => {
   const D = "2026-12-22";
   const renderPdfs = async (htmls: string[]) => htmls.map(() => new Uint8Array([1]));
   const renderPng = vi.fn(async () => new Uint8Array([2]));
+  const complete = vi.fn(async () => { throw new Error("模型不可用"); }); // 综述走规则版，不影响发送
   const dates = [...listDates({ from: "2026-11-01", to: "2026-11-22" }), ...listDates({ from: "2026-12-01", to: D })];
   const adjustRows = dates.map((statDate) => ({ statDate, network: "Organic", app: "PlayTime", installs: 1, registers: 1, firstDeposits: 1 }));
   const googleRows = dates.map((statDate) => ({ statDate, campaignName: "C1", installs: 0, registers: 1, firstDeposits: 1 }));
   const query = vi.mocked(prisma.$queryRawUnsafe);
   const run = (client: LarkReportClient) =>
-    runDailyReportDelivery({ endDate: D, recipients: ["a@x.com"], client, markerDir: dir, backoffMs: 0, renderPdfs, renderPng });
+    runDailyReportDelivery({ endDate: D, project: "PT Gaming", recipients: ["a@x.com"], client, markerDir: dir, backoffMs: 0, renderPdfs, renderPng, complete });
   beforeEach(() => { query.mockReset(); });
 
   it("两次查询即得综述、图与 PDF；截图失败时只少一张图", async () => {
@@ -167,9 +210,9 @@ describe("取数到发送", () => {
     const client = fakeClient();
     expect((await run(client))[0]!.status).toBe("sent");
     expect(query).toHaveBeenCalledTimes(2);
-    expect(client.uploadFile.mock.calls[0]![0].fileName).toBe("channel-detail-2026-12-22.pdf");
+    expect(client.uploadFile.mock.calls[0]![0].fileName).toBe("PT-Gaming-channel-detail-2026-12-22.pdf");
     expect(client.uploadImage).not.toHaveBeenCalled();
-    expect(client.sendText.mock.calls[0]![0].text).toContain("昨日（12/22）较前日（12/21）");
+    expect(client.sendText.mock.calls[0]![0].text).toContain("昨日首存 2");
   });
 
   it("缺数据：记为失败且不落标记，不发送任何消息；补数后重跑可送达", async () => {

@@ -1,26 +1,30 @@
 /**
- * 渠道总体情况：Adjust 日报的唯一数据来源。一次取数，同时供 Lark 文字综述、总体情况图与详细数据 PDF
+ * 渠道总体情况：投放日报的唯一数据来源，每个项目各出一份。一次取数，同时供 Lark 文字综述（overview-summary.ts）、总体情况图与详细数据 PDF
  * （channel-detail-report.ts）使用，三者数字必然一致
  *
- * 行：Paid 合计 / OEM / DSP / FB / TT / Google Ads-H5 / Google Ads-App / Organic / GP包-Organic / Total，共十行
+ * 行：Paid 合计 / OEM / DSP / FB / TT / Google Ads-H5 / Google Ads-App / iOS / Organic / GP包-Organic / Total，共十一行
  * 列：昨日、周环比、月环比，各含安装 / 注册 / 首充
  *   - 周环比：昨日所在周的周一 ~ 昨日，对比上周同期（周一出报告时即为完整的上一周对比再上一周）
  *   - 月环比：昨日所在月的 1 号 ~ 昨日，对比上月同日期（1 号出报告时即为完整的上个月；
  *     上月天数不足时截到上月最后一天）
  *
  * 取数：
- *   1. data.adjust_daily_app_metrics（日×应用包×渠道）近 60 天首充合计 > 0 的 network 才统计
- *   2. 按 adjust-channel-rules.ts 归到唯一渠道，再汇总各周期
- *   3. Google Ads-H5 不用 Adjust，取 data.google_ads_daily_event_metrics 所有转化（排除应用广告系列）
- * Paid = 六个渠道 + iOS 自然量 + GP 包其他付费来源（后两项在图中不单列，在详细数据 PDF 中列为「iOS」）；Total = Paid + Organic + GP包-Organic。
+ *   1. data.adjust_daily_app_metrics（项目×日×应用包×渠道，只取所选项目，首次归因口径）近 60 天首充合计 > 0 的 network 才统计
+ *   2. 按 project-channel-rules.ts 归到唯一渠道，再汇总各周期
+ *   3. Google Ads-H5 不用 Adjust，取 data.google_ads_daily_event_metrics 所有转化（排除应用广告系列）；
+ *      各项目只取自己的客户账号与转化动作，见 google-ads-projects.ts
+ * PT Gaming 固定显示全部行；其他项目不显示没有数据的渠道（如 Okada 没有 DSP）。
+ * Paid = 七个渠道之和，其中 iOS 为 iOS 自然量，另含极少量 GP 包其他付费来源；Total = Paid + Organic + GP包-Organic。
  * GP包-Organic 为三个 GP 包的 Organic，与 Paid、Organic 平级；Organic 为其余免费量，不含它。
  * 明细：各渠道下按 network 汇总，Google Ads-H5 按 campaign_name 汇总；渠道合计由明细相加得到。
  * 任一所需日期缺数据时抛 ChannelOverviewDataError，由投递侧判为发送失败，避免把缺数当成下降发出去。
  */
 import { prisma } from "@/lib/db";
-import { classifyAdjust, isDeprecatedApp, normalizeName, type AdjustChannel } from "./adjust-channel-rules";
+import { PT_GAMING, type AdjustProject } from "@/lib/server/integrations/adjust-projects";
+import { GOOGLE_ADS_PROJECTS } from "@/lib/server/integrations/google-ads-projects";
+import { classifyForProject, vendorOf } from "./project-channel-rules";
+import { isDeprecatedApp, normalizeName, type AdjustChannel } from "./adjust-channel-rules";
 import { PALETTE, addDays, changeRate, listDates, type DateWindow } from "./daily-report-core";
-import { REPORT_EVENT_MAP } from "./google-ads-daily-report";
 import { escapeXml } from "./svg-line-chart";
 
 /** 首存门槛回看天数：近 60 天首充合计为 0 的 network 不统计 */
@@ -44,7 +48,7 @@ export interface OverviewWindows {
 }
 const WINDOW_KEYS = ["yesterday", "dayBefore", "week", "prevWeek", "month", "prevMonth"] as const;
 type WindowKey = (typeof WINDOW_KEYS)[number];
-type WindowCounts = Record<WindowKey, Counts>;
+export type WindowCounts = Record<WindowKey, Counts>;
 
 /** 各周期起止日期，均以统计截止日（昨日）为锚点 */
 export function computeOverviewWindows(endDate: string): OverviewWindows {
@@ -85,28 +89,34 @@ export interface OverviewItem extends WindowCounts {
 export interface OverviewRow extends WindowCounts {
   label: string;
   kind: "paid" | "sub" | "organic" | "gpOrganic" | "total";
-  /** 子项，按本月首充从高到低；Paid（下一层是六个渠道）与 Total 无直接子项 */
+  /** 子项，按本月首充从高到低；Paid（下一层是七个渠道）与 Total 无直接子项 */
   items: OverviewItem[];
 }
 
 export interface ChannelOverview {
+  project: AdjustProject;
   endDate: string;
   windows: OverviewWindows;
-  /** 固定十行：Paid、六个渠道、Organic、GP包-Organic、Total */
+  /** Paid、七个渠道、Organic、GP包-Organic、Total；PT Gaming 固定十一行，其他项目略去没有数据的渠道 */
   rows: OverviewRow[];
   /** 本月 1 号至昨日的每日合计（口径同 Total），供详细数据 PDF 的折线图 */
   daily: Array<Counts & { date: string }>;
-  /** 计入 Paid 但不属于六个渠道的来源（iOS 自然量、GP 包其他付费来源）：图中不单列，详细数据 PDF 列在六个渠道之后 */
-  paidOther: OverviewRow;
+  /** OEM 按厂商合并（广告、自然量、导入设备），供文字综述下钻 */
+  oemVendors: OverviewItem[];
+  /** 统计周期内有 Google Ads-H5 数据而昨日没有：可能停投，也可能该账号同步失败，投递时提示核对 */
+  h5Missing?: boolean;
   /** 未匹配 / 暂挂来源在各周期的合计（未计入表格）与名单 */
   pending: { counts: WindowCounts; names: string[] };
 }
 
-/** 图中六个付费渠道，按展示顺序 */
-const SUB_CHANNELS = ["OEM", "DSP", "FB", "TT", "Google Ads-H5", "Google Ads-App"] as const;
+/** 七个付费渠道，按展示顺序 */
+const SUB_CHANNELS = ["OEM", "DSP", "FB", "TT", "Google Ads-H5", "Google Ads-App", "iOS"] as const;
 
-/** 计入 Total 的归类：六个渠道、其他付费、免费（含 GP 包 Organic）；未匹配来源与 Adjust 自统计的 H5 不计入 */
-const IN_TOTAL: ReadonlySet<AdjustChannel | "Google Ads-H5"> = new Set([...SUB_CHANNELS, "paid-other", "free", "gp-organic"] as const);
+/** 计入 Total 的归类：七个渠道、免费（含 GP 包 Organic）；未匹配来源与 Adjust 自统计的 H5 不计入 */
+const IN_TOTAL: ReadonlySet<AdjustChannel | "Google Ads-H5"> = new Set([...SUB_CHANNELS, "free", "gp-organic"] as const);
+
+/** 其他项目的渠道在各周期都没有注册、首充，且安装不足此值时不单列（多为测试包的个位数安装），仍计入合计 */
+const MIN_CHANNEL_INSTALLS = 200;
 
 const zeroCounts = (): Counts => ({ installs: 0, registers: 0, firstDeposits: 0 });
 const zeroWindows = (): WindowCounts => ({
@@ -122,7 +132,7 @@ const sumWindows = (parts: WindowCounts[]): WindowCounts => {
 };
 
 /** 归类并汇总（纯函数，便于单测） */
-export function assembleChannelOverview(endDate: string, adjust: AdjustAppFact[], googleH5: GoogleH5Fact[]): ChannelOverview {
+export function assembleChannelOverview(endDate: string, adjust: AdjustAppFact[], googleH5: GoogleH5Fact[], project: AdjustProject = PT_GAMING): ChannelOverview {
   const windows = computeOverviewWindows(endDate);
   const lookbackFrom = addDays(endDate, -(LOOKBACK_DAYS - 1));
 
@@ -134,12 +144,13 @@ export function assembleChannelOverview(endDate: string, adjust: AdjustAppFact[]
     }
   }
 
-  // 渠道 → 子项名 → 各周期合计
-  const groups = new Map<AdjustChannel | "Google Ads-H5", Map<string, WindowCounts>>();
+  // 渠道 → 子项名 → 各周期合计；OEM 另按厂商汇总一份
+  type GroupKey = AdjustChannel | "Google Ads-H5" | "oem-vendor";
+  const groups = new Map<GroupKey, Map<string, WindowCounts>>();
   const daily = new Map(listDates(windows.month).map((d) => [d, zeroCounts()]));
-  const add = (channel: AdjustChannel | "Google Ads-H5", name: string, statDate: string, c: Counts): void => {
+  const add = (channel: GroupKey, name: string, statDate: string, c: Counts): void => {
     const day = daily.get(statDate);
-    if (day && IN_TOTAL.has(channel)) addCounts(day, c);
+    if (day && channel !== "oem-vendor" && IN_TOTAL.has(channel)) addCounts(day, c);
     for (const k of WINDOW_KEYS) {
       if (statDate < windows[k].from || statDate > windows[k].to) continue;
       let items = groups.get(channel);
@@ -152,43 +163,50 @@ export function assembleChannelOverview(endDate: string, adjust: AdjustAppFact[]
 
   for (const f of adjust) {
     if (!depositors.has(normalizeName(f.network))) continue;
-    const channel = classifyAdjust(f.network, f.app);
-    if (channel === "excluded") continue;
+    const matched = classifyForProject(project, f.network, f.app);
+    if (matched === "excluded") continue;
+    // GP 包其他付费来源量极小，不单列，并入 iOS，保证各渠道相加等于 Paid
+    const channel = matched === "paid-other" ? "iOS" : matched;
     // GP包-Organic 的 network 都是 Organic，按应用包区分才看得出差异；
-    // paid-other 里的 Organic 只来自 iOS 包，注明以免与 Organic 渠道混淆
+    // iOS 里的 Organic 只来自 iOS 包，注明以免与 Organic 渠道混淆
+    // 其他项目的自然量分布在多个包，也按应用包列出（PT Gaming 沿用 network，展示为 apk）
+    const isOrganic = normalizeName(f.network) === "organic";
     const name = channel === "pending" ? `${f.network} × ${f.app}`
-      : channel === "gp-organic" ? f.app
-      : channel === "paid-other" && normalizeName(f.network) === "organic" ? "Organic（iOS 自然量）" : f.network;
+      : channel === "gp-organic" || (channel === "free" && isOrganic && project !== PT_GAMING) ? f.app
+      : channel === "iOS" && isOrganic ? "Organic（iOS 自然量）" : f.network;
     add(channel, name, f.statDate, f);
+    if (channel === "OEM") add("oem-vendor", vendorOf(f.network, f.app), f.statDate, f);
   }
   for (const f of googleH5) add("Google Ads-H5", f.campaignName, f.statDate, f);
 
-  const of = (c: AdjustChannel | "Google Ads-H5") => sumWindows([...(groups.get(c)?.values() ?? [])]);
+  const of = (c: GroupKey) => sumWindows([...(groups.get(c)?.values() ?? [])]);
   /** 子项：去掉各周期全为 0 的，按本月首充、注册、安装从高到低 */
-  const itemsOf = (c: AdjustChannel | "Google Ads-H5"): OverviewItem[] =>
+  const itemsOf = (c: GroupKey): OverviewItem[] =>
     [...(groups.get(c) ?? [])]
       .map(([name, w]) => ({ name, ...w }))
       .filter((i) => WINDOW_KEYS.some((k) => METRICS.some((m) => i[k][m] > 0)))
       .sort((a, b) => b.month.firstDeposits - a.month.firstDeposits || b.month.registers - a.month.registers
         || b.month.installs - a.month.installs || a.name.localeCompare(b.name));
   const subs = SUB_CHANNELS.map((c): OverviewRow => ({ label: c, kind: "sub", items: itemsOf(c), ...of(c) }));
-  const paidOther: OverviewRow = { label: "iOS", kind: "sub", items: itemsOf("paid-other"), ...of("paid-other") };
-  const paid = sumWindows([...subs, paidOther]);
+  const paid = sumWindows(subs);
   const gpOrganic: OverviewRow = { label: "GP包-Organic", kind: "gpOrganic", items: itemsOf("gp-organic"), ...of("gp-organic") };
   const organic = of("free");
+  const isListed = (r: OverviewRow) => project === PT_GAMING
+    || WINDOW_KEYS.some((k) => r[k].registers > 0 || r[k].firstDeposits > 0 || r[k].installs >= MIN_CHANNEL_INSTALLS);
 
   return {
+    project,
     endDate,
     windows,
     rows: [
       { label: "Paid", kind: "paid", items: [], ...paid },
-      ...subs,
+      ...subs.filter(isListed),
       { label: "Organic", kind: "organic", items: itemsOf("free"), ...organic },
-      gpOrganic,
+      ...[gpOrganic].filter(isListed),
       { label: "Total", kind: "total", items: [], ...sumWindows([paid, organic, gpOrganic]) },
     ],
     daily: [...daily].map(([date, c]) => ({ date, ...c })),
-    paidOther,
+    oemVendors: itemsOf("oem-vendor"),
     pending: { counts: of("pending"), names: itemsOf("pending").map((i) => i.name).sort() },
   };
 }
@@ -214,21 +232,23 @@ function assertComplete(source: string, have: Iterable<string>, need: string[], 
   }
 }
 
-/** 从库中取数并组装 */
-export async function loadChannelOverview(endDate: string): Promise<ChannelOverview> {
+/** 从库中取某项目的数据并组装 */
+export async function loadChannelOverview(endDate: string, project: AdjustProject = PT_GAMING): Promise<ChannelOverview> {
   const windows = computeOverviewWindows(endDate);
   const need = requiredDates(windows);
   const lookbackFrom = addDays(endDate, -(LOOKBACK_DAYS - 1));
   const from = need[0]! < lookbackFrom ? need[0]! : lookbackFrom;
 
+  const ads = GOOGLE_ADS_PROJECTS[project];
   const [adjust, google] = await Promise.all([
     prisma.$queryRawUnsafe<AdjustAppFact[]>(
       `SELECT to_char(stat_date, 'YYYY-MM-DD') AS "statDate", app, network,
               installs::float8 AS installs, register_cnt::float8 AS registers, first_deposit_cnt::float8 AS "firstDeposits"
          FROM data.adjust_daily_app_metrics
-        WHERE stat_date BETWEEN $1::date AND $2::date`,
+        WHERE project = $3 AND stat_date BETWEEN $1::date AND $2::date`,
       from,
       endDate,
+      project,
     ),
     // 应用广告系列（MULTI_CHANNEL）属于 Google Ads-App，由 Adjust 统计，这里排除
     prisma.$queryRawUnsafe<GoogleH5Fact[]>(
@@ -238,6 +258,7 @@ export async function loadChannelOverview(endDate: string): Promise<ChannelOverv
               COALESCE(SUM(e.all_conversions) FILTER (WHERE e.action_name = ANY($5::text[])), 0)::float8 AS "firstDeposits"
          FROM data.google_ads_daily_event_metrics e
         WHERE e.stat_date BETWEEN $1::date AND $2::date
+          AND e.customer_id = ANY($6::text[])
           AND NOT EXISTS (
             SELECT 1 FROM data.google_ads_daily_metrics m
              WHERE m.customer_id = e.customer_id AND m.campaign_id = e.campaign_id
@@ -245,17 +266,32 @@ export async function loadChannelOverview(endDate: string): Promise<ChannelOverv
         GROUP BY e.stat_date, e.campaign_name`,
       need[0]!,
       endDate,
-      [...REPORT_EVENT_MAP.installAliases],
-      [...REPORT_EVENT_MAP.registerActions],
-      [...REPORT_EVENT_MAP.firstDepositActions],
+      [...ads.installAliases],
+      [...ads.registerActions],
+      [...ads.firstDepositActions],
+      [...ads.customerIds],
     ),
   ]);
 
   assertComplete("Adjust 应用包日表", adjust.map((r) => r.statDate), need,
     `npx tsx scripts/sync-adjust-data.ts --from ${from} --to ${endDate} --app-only`);
-  assertComplete("Google Ads 事件表", google.map((r) => r.statDate), need,
+  let googleDates = google.map((r) => r.statDate);
+  const have = new Set(googleDates);
+  if (project !== PT_GAMING && need.some((d) => !have.has(d))) {
+    // 其他项目可能有几天没投放，本项目没有数据不算缺；但全部账号都没有数据说明当天没同步，不能当成 0 发出去
+    googleDates = (await prisma.$queryRawUnsafe<Array<{ statDate: string }>>(
+      `SELECT DISTINCT to_char(stat_date, 'YYYY-MM-DD') AS "statDate" FROM data.google_ads_daily_event_metrics
+        WHERE stat_date BETWEEN $1::date AND $2::date`,
+      need[0]!,
+      endDate,
+    )).map((r) => r.statDate);
+  }
+  assertComplete("Google Ads 事件表", googleDates, need,
     `npx tsx scripts/sync-google-ads-data.ts --from ${need[0]} --to ${endDate} --tables daily,event`);
-  return assembleChannelOverview(endDate, adjust, google);
+  return {
+    ...assembleChannelOverview(endDate, adjust, google, project),
+    h5Missing: have.size > 0 && !have.has(endDate),
+  };
 }
 
 // ───────────────────────────── 图片 HTML ─────────────────────────────
@@ -274,79 +310,6 @@ function delta(cur: number, prev: number): string {
   const text = `${Math.abs(rate * 100).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
   if (Number((rate * 100).toFixed(1)) === 0) return `<span class="d none">0.0%</span>`;
   return rate > 0 ? `<span class="d up">▲ ${text}</span>` : `<span class="d down">▼ ${text}</span>`;
-}
-
-/** 综述中每个指标最多列几个细分渠道作为原因 */
-const MAX_DRIVERS = 3;
-/** 细分渠道的增减达到所属大类前日值的此比例才列出，略去零碎波动 */
-const MIN_DRIVER_SHARE = 0.005;
-const METRIC_NAMES = { installs: "安装", registers: "注册", firstDeposits: "首充" } as const;
-
-type SummaryGroup = "Paid" | "Organic" | "GP包-Organic";
-
-/** 大类下的细分渠道：OEM、DSP、FB、TT 到 network，Google Ads 与 iOS 各作为一个渠道；Organic 到 network，名称同详细数据 PDF；GP包-Organic 到应用包 */
-function subChannels(o: ChannelOverview, label: SummaryGroup): OverviewItem[] {
-  const row = (l: string) => o.rows.find((r) => r.label === l)!;
-  const whole = (r: OverviewRow): OverviewItem => ({ ...r, name: r.label });
-  const isOrganic = (i: OverviewItem) => normalizeName(i.name) === "organic";
-  if (label === "GP包-Organic") return row(label).items;
-  if (label === "Organic") {
-    return row("Organic").items.map((i) => (isOrganic(i) ? { ...i, name: "apk" } : i));
-  }
-  return [
-    ...["OEM", "DSP", "FB", "TT"].flatMap((c) => row(c).items.map((i) => (isOrganic(i) ? { ...i, name: `${c} Organic` } : i))),
-    ...["Google Ads-H5", "Google Ads-App"].map((c) => whole(row(c))),
-    whole(o.paidOther),
-  ];
-}
-
-/**
- * 某大类某指标升降的原因：与大类同方向的细分渠道，按增减数量从大到小（小渠道的百分比再大也排不到前面）。
- * 都达不到门槛时取影响最大的一个，保证有升降就有原因
- */
-function drivers(o: ChannelOverview, label: SummaryGroup, m: (typeof METRICS)[number]): OverviewItem[] {
-  const total = o.rows.find((r) => r.label === label)!;
-  const sign = Math.sign(total.yesterday[m] - total.dayBefore[m]);
-  const min = Math.max(1, total.dayBefore[m] * MIN_DRIVER_SHARE);
-  const diff = (i: OverviewItem) => (i.yesterday[m] - i.dayBefore[m]) * sign;
-  const same = subChannels(o, label).filter((i) => diff(i) > 0).sort((x, y) => diff(y) - diff(x));
-  const main = same.filter((i) => diff(i) >= min).slice(0, MAX_DRIVERS);
-  return main.length ? main : same.slice(0, 1);
-}
-
-/** 较前日的升降百分比（一位小数）；前日为 0 时返回 null */
-function changePct(cur: number, prev: number): number | null {
-  const rate = changeRate(cur, prev);
-  return rate === null ? null : Number((rate * 100).toFixed(1));
-}
-
-/**
- * Lark 文字综述：Total / Organic / GP包-Organic / Paid 昨日各指标及较前日的升降，
- * 除 Total 外逐项说明升降的原因（哪些细分渠道、各自升降多少）
- */
-export function overviewSummaryText(o: ChannelOverview): string {
-  const change = (cur: number, prev: number) => {
-    const pct = changePct(cur, prev);
-    if (pct === null) return "前日为 0";
-    return pct === 0 ? "持平" : `${pct > 0 ? "↑" : "↓"}${Math.abs(pct).toFixed(1)}%`;
-  };
-  const lines = (["Total", "Organic", "GP包-Organic", "Paid"] as const).flatMap((label) => {
-    const r = o.rows.find((x) => x.label === label)!;
-    const head = `${label}：${METRICS.map((m) => `${METRIC_NAMES[m]} ${num(r.yesterday[m])}（${change(r.yesterday[m], r.dayBefore[m])}）`).join("，")}`;
-    if (label === "Total") return [head];
-    const reasons = METRICS.flatMap((m) => {
-      if (r.yesterday[m] === r.dayBefore[m] || changePct(r.yesterday[m], r.dayBefore[m]) === 0) return []; // 持平不解释
-      const word = r.yesterday[m] > r.dayBefore[m] ? "上升" : "下降";
-      const ds = drivers(o, label, m);
-      const text = ds.map((d) => {
-        const pct = changePct(d.yesterday[m], d.dayBefore[m]);
-        return pct === null ? `${d.name} 新增 ${num(d.yesterday[m])}` : `${d.name} ${word} ${Math.abs(pct).toFixed(1)}%`;
-      }).join("、");
-      return text ? [`  · ${METRIC_NAMES[m]}${word}是因为 ${text}`] : [];
-    });
-    return [head, ...reasons];
-  });
-  return [`昨日（${range(o.windows.yesterday)}）较前日（${range(o.windows.dayBefore)}）：`, ...lines].join("\n");
 }
 
 /** 表头（两行）：总体情况图与详细数据 PDF 共用 */
@@ -370,7 +333,7 @@ export function renderChannelOverviewHtml(o: ChannelOverview): string {
   const rows = o.rows.map((r) => `<tr class="${r.kind}"><th scope="row">${escapeXml(r.label)}</th>${overviewMetricCells(r)}</tr>`).join("");
 
   return `<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>渠道总体情况 ${o.endDate}</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>${o.project} 渠道总体情况 ${o.endDate}</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; background: #fff; font-family: "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; color: ${PALETTE.navy}; }
@@ -398,7 +361,7 @@ export function renderChannelOverviewHtml(o: ChannelOverview): string {
   tr.total th, tr.total b { font-weight: 800; }
 </style></head>
 <body><div id="overview">
-  <h1>渠道总体情况</h1>
+  <h1>${o.project} 渠道总体情况</h1>
   <p class="asof">数据截至 ${o.endDate}（UTC+8）</p>
   <table>
     <colgroup><col class="name"><col span="9"></colgroup>

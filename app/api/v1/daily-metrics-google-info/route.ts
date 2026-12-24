@@ -30,6 +30,7 @@ const ConfigSchema = z.object({
   customerId: GoogleAdsCustomerIdSchema.optional(),
   loginCustomerId: GoogleAdsCustomerIdSchema.optional(),
   loginCustomerIds: z.array(GoogleAdsCustomerIdSchema).optional(),
+  directCustomerIds: z.array(GoogleAdsCustomerIdSchema).optional(),
 }).refine((v) => Boolean(v.customerId || v.loginCustomerId));
 
 export async function POST(request: Request) {
@@ -54,8 +55,8 @@ export async function POST(request: Request) {
     const customerId = accounts[0]?.customer_id ?? (!config.loginCustomerId ? config.customerId : undefined);
     if (!customerId) throw new ApiError(404, "CAMPAIGN_ACCOUNT_NOT_FOUND", "尚未同步该 Campaign，无法定位客户账户，请先同步 Google Ads 日报");
     if (!GoogleAdsCustomerIdSchema.safeParse(customerId).success) throw new ApiError(503, "INVALID_CAMPAIGN_ACCOUNT", "Campaign 的客户账户记录无效");
-    // 客户账号可能挂在任一经理下：逐个经理尝试，无权限时换下一个（单账户配置时不带经理）
-    const managers = googleAdsManagerIds(config);
+    // 客户账号可能挂在任一经理下：逐个经理尝试，无权限时换下一个（单账户配置、直接授权的账号不带经理）
+    const managers = config.directCustomerIds?.includes(customerId) ? [] : googleAdsManagerIds(config);
     let response!: Awaited<ReturnType<typeof cachedRestRequest>>;
     for (const manager of managers.length ? managers : [undefined]) {
       response = await cachedRestRequest(googleAdsSourceConfig(customerId, manager), {

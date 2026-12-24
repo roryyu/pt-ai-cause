@@ -49,6 +49,7 @@ import {
   buildEventQuery,
   buildSyncDates,
   dateInTimeZone,
+  fetchDirectAccount,
   eventRowToValues,
   rowToValues,
   runGoogleAdsSync,
@@ -255,6 +256,16 @@ describe("selectSyncAccounts（客户账号筛选）", () => {
       ["5815843411", "3352470562"],
       ["9418580384", "3352470562"],
     ]);
+  });
+
+  it("直接授权账号：不带经理读取；经理账户、停用、无返回时报错", async () => {
+    const search = (customer?: Record<string, unknown>) => vi.fn(async () => (customer ? [{ customer }] : []));
+    const ok = search({ id: "8842728584", descriptiveName: "Hann Online", manager: false, status: "ENABLED", currencyCode: "USD", timeZone: "Asia/Manila" });
+    expect(await fetchDirectAccount("8842728584", ok)).toEqual({ id: "8842728584", name: "Hann Online", currencyCode: "USD", timeZone: "Asia/Manila" });
+    expect(ok).toHaveBeenCalledWith("8842728584", undefined, expect.stringContaining("FROM customer"));
+    await expect(fetchDirectAccount("1", search({ id: "1", manager: true }))).rejects.toThrow("经理账户");
+    await expect(fetchDirectAccount("1", search({ id: "1", status: "CANCELED" }))).rejects.toThrow("CANCELED");
+    await expect(fetchDirectAccount("1", search())).rejects.toThrow("未返回账户信息");
   });
 
   it("status 缺省视为启用；时区缺省回退 UTC；空列表返回空", () => {

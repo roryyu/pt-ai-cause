@@ -17,7 +17,8 @@
  * 1. 读取已注册数据源「Google Ads」config（customerId / loginCustomerId / loginCustomerIds，init-google-ads-source.ts 注册）
  * 2. 账户发现：配置经理账户时，逐个经理动态枚举其下全部启用投放客户账号（多经理见 loginCustomerIds，
  *    新增客户账号无需改配置），每个客户账号经其所属经理（login-customer-id）查询；同一客户出现在多个经理下时取首个；
- *    单个经理枚举失败记为告警、不阻断其他经理。仅配置 customerId 时同步该单账户。
+ *    单个经理枚举失败记为告警、不阻断其他经理。直接授权的客户账号（directCustomerIds，不在经理下）逐个读取、
+ *    不带经理查询。两者都没配、仅配置 customerId 时同步该单账户。
  *    「昨日」按各账户自己的时区计算，避免跨日错位
  * 3. 建表（幂等）：data.google_ads_daily_metrics，PK(stat_date, customer_id, campaign_id)；
  *    data.google_ads_daily_event_metrics，PK(stat_date, customer_id, campaign_id, action)；
@@ -49,7 +50,7 @@
 import { prisma } from "@/lib/db";
 import { computeBackoffMs } from "@/lib/server/connectors/api-cache";
 import { parseRetryAfterMs } from "@/lib/server/connectors/api";
-import { GoogleAdsCustomerIdSchema, googleAdsError, googleAdsManagerIds } from "@/lib/server/connectors/google-ads";
+import { GoogleAdsCustomerIdSchema, googleAdsDirectIds, googleAdsError, googleAdsManagerIds } from "@/lib/server/connectors/google-ads";
 import { CATEGORY_LABELS } from "@/lib/server/connectors/google-ads-conversion-info";
 
 const API_ROOT = "https://googleads.googleapis.com/v26";
@@ -890,6 +891,18 @@ export function mergeManagerAccounts(groups: SyncAccount[][]): SyncAccount[] {
   return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
+const CUSTOMER_QUERY = "SELECT customer.id, customer.descriptive_name, customer.manager, customer.status, customer.currency_code, customer.time_zone FROM customer LIMIT 1";
+
+/** 读取一个直接授权的客户账号（不带经理）；经理账户或已停用时抛错 */
+export async function fetchDirectAccount(id: string, search: (customerId: string, loginCustomerId: string | undefined, query: string) => Promise<Array<Record<string, unknown>>> = googleAdsSearch): Promise<SyncAccount> {
+  const rows = await search(id, undefined, CUSTOMER_QUERY);
+  const c = rows[0]?.customer as { id?: string; descriptiveName?: string; manager?: boolean; status?: string; currencyCode?: string; timeZone?: string } | undefined;
+  if (!c?.id) throw new Error("未返回账户信息");
+  if (c.manager) throw new Error("是经理账户，应配置到 loginCustomerIds");
+  if (c.status && c.status !== "ENABLED") throw new Error(`账户状态为 ${c.status}`);
+  return { id, name: c.descriptiveName ?? "", currencyCode: c.currencyCode ?? "", timeZone: c.timeZone || "UTC" };
+}
+
 // ─── HTTP（google-auth-library ADC 直连：批量同步不经连接器模板/截断限制） ─────
 
 let authPromise: Promise<InstanceType<typeof import("google-auth-library").GoogleAuth>> | undefined;
@@ -1132,10 +1145,11 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     "SELECT id, config FROM cause.data_sources WHERE name = $1 AND type = $2 LIMIT 1",
     "Google Ads", "api",
   );
-  const config = (typeof sources[0]?.config === "string" ? JSON.parse(sources[0].config) : sources[0]?.config ?? {}) as { customerId?: string; loginCustomerId?: string; loginCustomerIds?: string[] };
+  const config = (typeof sources[0]?.config === "string" ? JSON.parse(sources[0].config) : sources[0]?.config ?? {}) as { customerId?: string; loginCustomerId?: string; loginCustomerIds?: string[]; directCustomerIds?: string[] };
   const customerId = config.customerId ? GoogleAdsCustomerIdSchema.parse(config.customerId) : undefined;
   const managerIds = googleAdsManagerIds(config);
-  if (!customerId && managerIds.length === 0) {
+  const directIds = googleAdsDirectIds(config);
+  if (!customerId && managerIds.length === 0 && directIds.length === 0) {
     throw new GoogleAdsSyncConfigError("Google Ads 数据源未配置账户：先运行 npx tsx scripts/init-google-ads-source.ts --customer-id <10位ID> [--login-customer-id <经理ID>]（配置经理 ID 时自动同步其下全部启用客户账号）");
   }
   const auth = await getAuth().catch((error: unknown) => {
@@ -1145,7 +1159,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   // ─── 2. 账户发现（经理模式枚举全部启用投放客户账号；「昨日」按各账户时区） ───
   let accounts: SyncAccount[];
   const warnings: string[] = [];
-  if (managerIds.length) {
+  if (managerIds.length || directIds.length) {
     const groups: SyncAccount[][] = [];
     const managerErrors: string[] = [];
     for (const manager of managerIds) {
@@ -1162,9 +1176,19 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
         log(`   ⚠️ 经理 ${manager} 枚举失败：${msg}`);
       }
     }
+    for (const id of directIds) {
+      try {
+        groups.push([await fetchDirectAccount(id)]);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        managerErrors.push(`${id}：${msg}`);
+        warnings.push(`直接授权账号 ${id} 读取失败（已跳过，本次未同步）：${msg}`);
+        log(`   ⚠️ 直接授权账号 ${id} 读取失败：${msg}`);
+      }
+    }
     accounts = mergeManagerAccounts(groups);
     if (accounts.length === 0) {
-      throw new GoogleAdsSyncConfigError(`经理账户 ${managerIds.join("、")} 下没有可同步的启用投放客户账号，请核对服务账号授权${managerErrors.length ? `（${managerErrors.join("；")}）` : ""}`);
+      throw new GoogleAdsSyncConfigError(`经理账户 ${managerIds.join("、") || "（未配置）"} 下没有可同步的启用投放客户账号，请核对服务账号授权${managerErrors.length ? `（${managerErrors.join("；")}）` : ""}`);
     }
   } else {
     log(`→ 拉取账户 ${customerId} 元信息 ...`);
@@ -1178,12 +1202,12 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   if (options.accounts?.length) {
     const wanted = new Set(options.accounts.map((id) => GoogleAdsCustomerIdSchema.parse(id.replace(/-/g, "").trim())));
     const missing = [...wanted].filter((id) => !accounts.some((a) => a.id === id));
-    if (missing.length) throw new GoogleAdsSyncConfigError(`指定的客户账号不在已配置经理账户下的启用账户中：${missing.join("、")}（可同步：${accounts.map((a) => a.id).join("、")}）`);
+    if (missing.length) throw new GoogleAdsSyncConfigError(`指定的客户账号不在已配置的启用账户中：${missing.join("、")}（可同步：${accounts.map((a) => a.id).join("、")}）`);
     accounts = accounts.filter((a) => wanted.has(a.id));
     log(`→ 本次仅同步指定客户账号：${[...wanted].join("、")}`);
   }
   const datePeriod = options.from && options.to ? `${options.from}:${options.to}` : `-${Math.max(1, Math.floor(options.days ?? 1))}d:-1d`;
-  log(`   共 ${accounts.length} 个客户账号：${accounts.map((a) => `${a.id}「${a.name}」${a.currencyCode}/${a.timeZone}${a.loginCustomerId ? `（经理 ${a.loginCustomerId}）` : ""}`).join("、")}`);
+  log(`   共 ${accounts.length} 个客户账号：${accounts.map((a) => `${a.id}「${a.name}」${a.currencyCode}/${a.timeZone}${a.loginCustomerId ? `（经理 ${a.loginCustomerId}）` : directIds.includes(a.id) ? "（直接授权）" : ""}`).join("、")}`);
 
   // ─── 3. 建表（幂等） ──────────────────────────────────────────────────────
   log(`→ 确保 ${TABLE} 表存在（日×账户×Campaign 3 维主键 + ${COLUMN_SOURCES.length - DIM_COUNT} 属性/指标列）...`);

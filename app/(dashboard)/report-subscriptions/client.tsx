@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils";
 /**
  * 报告订阅（每日数据报告的收件人管理）
  * 绑定接收 PDF 日报的企业邮箱（机器人私聊）或 Lark 群 ID（oc_ 开头，发到群里）；
+ * 每个收件人可选接收哪些项目，每个项目各发一份日报。
  * 每日定时发送（scripts/send-daily-reports.ts）发给启用的订阅，「立即发送」走同一链路并强制重发。
  * 数据来源：/api/v1/report-subscriptions。
  */
@@ -25,6 +26,7 @@ interface Subscription {
   id: string;
   email: string;
   name: string;
+  projects: string[];
   enabled: boolean;
   lastSentAt: string | null;
   lastStatus: "sending" | "sent" | "skipped" | "failed" | null;
@@ -34,6 +36,8 @@ interface Subscription {
 
 interface ListResponse {
   subscriptions: Subscription[];
+  /** 可选项目，按固定顺序 */
+  projects: string[];
   larkConfigured: boolean;
   scheduleEnabled: boolean;
 }
@@ -51,8 +55,8 @@ const formatTime = (iso: string) => new Date(iso).toLocaleString("zh-CN", { hour
 
 /** 后台发送期间刷新结果的间隔 */
 const POLL_MS = 3_000;
-/** 已点击发送的标识：同一收件人换统计截止日后可再发 */
-const sentKey = (endDate: string, id: string) => `${endDate}|${id}`;
+/** 已点击发送的标识：同一收件人换统计截止日或所选项目后可再发 */
+const sentKey = (endDate: string, s: Pick<Subscription, "id" | "projects">) => `${endDate}|${s.id}|${s.projects.join(",")}`;
 
 const STATUS_META = {
   sending: { label: "发送中", bg: "var(--purple-pale)", fg: "var(--purple)", Icon: Loader2 },
@@ -89,6 +93,40 @@ function Check({ checked, onChange, label, disabled }: { checked: boolean; onCha
   );
 }
 
+/** 项目多选：至少保留一个 */
+function ProjectPicker({ options, value, onChange, disabled, label }: {
+  options: string[];
+  value: string[];
+  onChange: (v: string[]) => void;
+  disabled?: boolean;
+  label: string;
+}) {
+  return (
+    <div role="group" aria-label={label} className="flex flex-wrap items-center gap-1">
+      {options.map((p) => {
+        const on = value.includes(p);
+        const last = on && value.length === 1;
+        return (
+          <button
+            key={p}
+            type="button"
+            aria-pressed={on}
+            disabled={disabled || last}
+            title={last ? "至少保留一个项目" : undefined}
+            onClick={() => onChange(options.filter((x) => (x === p ? !on : value.includes(x))))}
+            className={cn("whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors", last ? "cursor-not-allowed" : "disabled:opacity-50")}
+            style={on
+              ? { background: "var(--purple-pale)", borderColor: "var(--purple)", color: "var(--purple)" }
+              : { borderColor: "var(--line)", color: "var(--muted)" }}
+          >
+            {p}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function ReportSubscriptionsClient() {
   const [data, setData] = useState<ListResponse | null>(null);
   const [error, setError] = useState("");
@@ -100,6 +138,7 @@ export function ReportSubscriptionsClient() {
   const [kind, setKind] = useState<RecipientKind>("email");
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
+  const [projects, setProjects] = useState<string[]>(["PT Gaming"]);
   const [adding, setAdding] = useState(false);
 
   const load = useCallback(async () => {
@@ -131,7 +170,7 @@ export function ReportSubscriptionsClient() {
     const json = await apiFetch<Subscription>("/api/v1/report-subscriptions", {
       method: "POST",
       headers: JSON_HEADERS,
-      body: JSON.stringify({ email, name }),
+      body: JSON.stringify({ email, name, projects }),
     });
     if (json.ok) {
       setEmail("");
@@ -143,8 +182,8 @@ export function ReportSubscriptionsClient() {
     setAdding(false);
   };
 
-  /** 行内修改：启用定时发送 */
-  const patch = async (s: Subscription, change: Pick<Subscription, "enabled">) => {
+  /** 行内修改：启用定时发送、接收的项目 */
+  const patch = async (s: Subscription, change: Partial<Pick<Subscription, "enabled" | "projects">>) => {
     setBusyId(s.id);
     const json = await apiFetch<Subscription>(`/api/v1/report-subscriptions/${s.id}`, {
       method: "PATCH",
@@ -180,8 +219,8 @@ export function ReportSubscriptionsClient() {
     return () => clearInterval(timer);
   }, [sending]);
 
-  /** 按钮是否显示「已发送」：点击后立即生效，发送失败时恢复可点以便重试；换统计截止日可再发 */
-  const isSent = (s: Subscription) => s.lastStatus === "sending" || (clicked.has(sentKey(endDate, s.id)) && s.lastStatus !== "failed");
+  /** 按钮是否显示「已发送」：点击后立即生效，发送失败时恢复可点以便重试；换统计截止日或项目可再发 */
+  const isSent = (s: Subscription) => s.lastStatus === "sending" || (clicked.has(sentKey(endDate, s)) && s.lastStatus !== "failed");
   const enabledSubs = subs.filter((s) => s.enabled);
   /** 「全部立即发送」只发给还没点过的启用订阅，避免重复 */
   const remaining = enabledSubs.filter((s) => !isSent(s));
@@ -193,10 +232,10 @@ export function ReportSubscriptionsClient() {
       setError("没有可发送的订阅（全部发送只发给已启用定时发送的收件人）");
       return;
     }
-    const who = targets.length === 1 ? targets[0]!.email : `${targets.length} 个收件人`;
+    const who = targets.length === 1 ? `${targets[0]!.email}（${targets[0]!.projects.join("、")}）` : `${targets.length} 个收件人（各自所选项目）`;
     if (!window.confirm(`立即把截至 ${endDate} 的日报经 Lark 发送给 ${who}？\n当天已发送过也会再发一次。`)) return;
     const ids = targets.map((s) => s.id);
-    const keys = ids.map((id) => sentKey(endDate, id));
+    const keys = targets.map((s) => sentKey(endDate, s));
     setNotice("");
     setError("");
     setClicked((c) => new Set([...c, ...keys]));
@@ -231,7 +270,7 @@ export function ReportSubscriptionsClient() {
           报告订阅
         </h1>
         <p className="mt-0.5 text-sm" style={{ color: "var(--muted)" }}>
-          绑定接收每日投放日报的企业邮箱（机器人私聊）或 Lark 群 ID（发到群里，需先把机器人拉进群），依次发送综述、渠道总体情况图和详细数据 PDF
+          绑定接收每日投放日报的企业邮箱（机器人私聊）或 Lark 群 ID（发到群里，需先把机器人拉进群），每个项目各发一份：综述、渠道总体情况图和详细数据 PDF
           <span className="ml-2 font-semibold" style={{ color: "var(--purple)" }}>共 {subs.length} 个</span>
         </p>
       </header>
@@ -341,6 +380,7 @@ export function ReportSubscriptionsClient() {
           className="w-48 rounded-[8px] border px-2.5 py-1.5 text-xs outline-none focus:border-[var(--purple)]"
           style={inputStyle}
         />
+        <ProjectPicker options={data?.projects ?? []} value={projects} onChange={setProjects} label="接收的项目" />
         <button
           type="submit"
           disabled={adding || !email.trim()}
@@ -361,6 +401,7 @@ export function ReportSubscriptionsClient() {
           <thead>
             <tr className="border-b" style={{ borderColor: "var(--line)", color: "var(--muted)" }}>
               <th className="px-4 py-2.5 font-medium">收件人（邮箱 / 群）</th>
+              <th className="px-3 py-2.5 font-medium">接收的项目</th>
               <th className="px-3 py-2.5 font-medium">每日定时发送</th>
               <th className="px-3 py-2.5 font-medium">最近发送</th>
               <th className="px-3 py-2.5 font-medium">操作</th>
@@ -381,6 +422,15 @@ export function ReportSubscriptionsClient() {
                       {s.email}
                     </span>
                     {s.name && <span className="block text-[11px]" style={{ color: "var(--muted)" }}>{s.name}</span>}
+                  </td>
+                  <td className="px-3 py-2.5">
+                    <ProjectPicker
+                      options={data?.projects ?? []}
+                      value={s.projects}
+                      disabled={busy || s.lastStatus === "sending"}
+                      onChange={(v) => void patch(s, { projects: v })}
+                      label={`${s.email} 接收的项目`}
+                    />
                   </td>
                   <td className="px-3 py-2.5">
                     <Check checked={s.enabled} disabled={busy} onChange={(v) => void patch(s, { enabled: v })} label={s.enabled ? "启用" : "停用"} />
@@ -431,7 +481,7 @@ export function ReportSubscriptionsClient() {
             })}
             {!subs.length && (
               <tr>
-                <td colSpan={4} className="px-4 py-12 text-center" style={{ color: "var(--muted)" }}>
+                <td colSpan={5} className="px-4 py-12 text-center" style={{ color: "var(--muted)" }}>
                   还没有绑定收件人，在上方输入企业邮箱或 Lark 群 ID 后点击「绑定」
                 </td>
               </tr>

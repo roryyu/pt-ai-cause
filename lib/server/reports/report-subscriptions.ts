@@ -1,25 +1,35 @@
 /**
  * 每日数据报告订阅（cause.report_subscriptions）与按订阅投递
  *
- * 管理页维护收件人（企业邮箱或 Lark 群 ID）；定时脚本发送全部启用的订阅，
+ * 管理页维护收件人（企业邮箱或 Lark 群 ID）及其接收的项目；定时脚本发送全部启用的订阅，
  * 管理页「立即发送」可指定订阅（含未启用的），先受理再后台发送；两者的结果都回写最近一次状态。
  */
+import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { env } from "@/lib/env";
 import { ApiError } from "@/lib/server/api-error";
+import { ADJUST_PROJECTS, PT_GAMING, type AdjustProject } from "@/lib/server/integrations/adjust-projects";
 import { createLarkClient } from "@/lib/server/integrations/lark";
 import {
   errorText,
-  runDailyReportDelivery,
+  runProjectDeliveries,
   type LarkReportClient,
-  type RecipientResult,
+  type ProjectDeliveryResult,
 } from "./daily-report-delivery";
+
+/** 接收的项目：至少一个，去重并按固定顺序保存 */
+export const ProjectsSchema = z
+  .array(z.enum(ADJUST_PROJECTS))
+  .min(1, "至少选择一个项目")
+  .transform((list) => ADJUST_PROJECTS.filter((p) => list.includes(p)));
+export const DEFAULT_PROJECTS: AdjustProject[] = [PT_GAMING];
 
 /** 订阅列表出口字段（不含内部字段） */
 export const SUBSCRIPTION_SELECT = {
   id: true,
   email: true,
   name: true,
+  projects: true,
   enabled: true,
   lastSentAt: true,
   lastStatus: true,
@@ -40,27 +50,31 @@ export interface DeliverOptions {
   endDate: string;
   /** 指定订阅 ID（立即发送）；缺省为全部启用的订阅（定时发送） */
   ids?: string[];
+  /** 只处理这些项目（与收件人所选取交集）；缺省为收件人所选的全部项目 */
+  projects?: readonly AdjustProject[];
   force?: boolean;
   client?: LarkReportClient;
   log?: (msg: string) => void;
   renderPdfs?: (htmls: string[]) => Promise<Uint8Array[]>;
 }
 
-export interface SubscriptionDeliveryResult extends RecipientResult {
+export interface SubscriptionDeliveryResult extends ProjectDeliveryResult {
   id: string;
 }
 
 interface Target {
   id: string;
   email: string;
+  projects: string[];
 }
+const TARGET_SELECT = { id: true, email: true, projects: true } as const;
 
 /** 取待发送的订阅：指定 ids，或全部启用的订阅 */
 async function findTargets(ids?: string[]): Promise<Target[]> {
   const subs = await prisma.reportSubscription.findMany({
     where: ids ? { id: { in: ids } } : { enabled: true },
     orderBy: { createdAt: "asc" },
-    select: { id: true, email: true },
+    select: TARGET_SELECT,
   });
   if (ids && subs.length !== new Set(ids).size) throw new ApiError(404, "REPORT_SUBSCRIPTION_NOT_FOUND", "部分订阅不存在或已删除");
   return subs;
@@ -68,9 +82,13 @@ async function findTargets(ids?: string[]): Promise<Target[]> {
 
 /** 发送并回写最近一次结果 */
 async function deliverAndRecord(subs: Target[], client: LarkReportClient, opts: Omit<DeliverOptions, "ids" | "client">): Promise<SubscriptionDeliveryResult[]> {
-  const results = await runDailyReportDelivery({
+  const wanted = opts.projects ?? ADJUST_PROJECTS;
+  const recipients = subs
+    .map((s) => ({ email: s.email, projects: wanted.filter((p) => s.projects.includes(p)) }))
+    .filter((r) => r.projects.length > 0);
+  const results = await runProjectDeliveries({
     endDate: opts.endDate,
-    recipients: subs.map((s) => s.email),
+    recipients,
     client,
     force: opts.force,
     log: opts.log,
@@ -87,7 +105,8 @@ async function deliverAndRecord(subs: Target[], client: LarkReportClient, opts: 
         data: {
           lastStatus: r.status,
           lastError: r.error ?? null,
-          ...(r.status === "sent" ? { lastSentAt: now } : {}),
+          // 部分项目失败时仍有项目送达
+          ...(r.projects.some((p) => p.status === "sent") ? { lastSentAt: now } : {}),
         },
       }),
     ),
@@ -125,7 +144,7 @@ export async function startManualDelivery(endDate: string, ids?: string[]): Prom
       OR: [{ lastStatus: null }, { lastStatus: { not: "sending" } }, { updatedAt: { lt: new Date(Date.now() - SENDING_STALE_MS) } }],
     },
     data: { lastStatus: "sending", lastError: null },
-    select: { id: true, email: true },
+    select: TARGET_SELECT,
   });
   if (!claimed.length) throw new ApiError(409, "REPORT_SENDING", "正在发送中，请勿重复点击");
   const claimedIds = claimed.map((s) => s.id);

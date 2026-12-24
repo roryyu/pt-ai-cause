@@ -18,7 +18,7 @@ const SendSchema = z.object({
 /**
  * POST /api/v1/report-subscriptions/send — 立即发送每日数据报告
  *
- * 与定时发送同一投递链路（综述 → 总体情况图 → 详细数据 PDF），但忽略「当日已发送」标记强制重发；
+ * 与定时发送同一投递链路（按收件人所选项目逐个发送：综述 → 总体情况图 → 详细数据 PDF），但忽略「当日已发送」标记强制重发；
  * 校验后立即返回 202（ids 为本次受理的订阅），后台发送，结果逐个回写订阅的最近状态（sending → sent / failed）。
  * 正在发送的订阅不会重复受理，全部都在发送时返回 409 REPORT_SENDING。未配置 Lark 凭据返回 503 LARK_NOT_CONFIGURED。
  */
