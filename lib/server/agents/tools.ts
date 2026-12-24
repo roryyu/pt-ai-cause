@@ -22,7 +22,7 @@ import {
 // 数据范围、护栏与目录逻辑已迁至 agent-api/service（无 LangChain 依赖，HTTP Agent API 与本文件共用）；
 // 此处转出保持既有导入路径（workers / tests）不变。
 export {
-  ASK_EXCLUDED_TABLES, ASK_SYNCED_TABLES, LARGE_TABLES, LARGE_TABLE_MAX_LIMIT,
+  ASK_SYNCED_TABLES, LARGE_TABLES, LARGE_TABLE_MAX_LIMIT,
   isAdjustSource, excludeAdjustModels, askSemanticModels,
   largeTableSqlViolation, largeTableOperatorViolation,
   runOperatorToolDescription, runtimeRunOperatorToolDescription,

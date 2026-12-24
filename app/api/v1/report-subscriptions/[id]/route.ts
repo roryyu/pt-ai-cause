@@ -16,7 +16,7 @@ const UpdateSubscriptionSchema = z
   })
   .partial();
 
-/** PATCH /api/v1/report-subscriptions/:id — 修改邮箱、备注、接收的项目或启用状态 */
+/** PATCH /api/v1/report-subscriptions/:id — 修改邮箱、备注、接收的日报或启用状态 */
 export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
     await requireActor(request);

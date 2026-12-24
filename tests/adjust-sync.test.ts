@@ -71,7 +71,7 @@ describe("parseEventIds（事件 slug 动态校验）", () => {
 // ─── buildSyncReportParams：同步拉数参数组装（含时区口径） ─────────────────────
 
 describe("buildSyncReportParams（同步请求参数）", () => {
-  it("5 维粒度 + 17 指标 + 区间/时区/排序齐备，指标与落库列对齐", () => {
+  it("5 维粒度 + 19 指标 + 区间/时区/排序齐备，指标与落库列对齐", () => {
     const params = buildSyncReportParams("-3d:-3d", DEFAULT_UTC_OFFSET);
     expect(params["dimensions"]).toBe("day,network,country_code,os_name,campaign_network");
     expect(params["dimensions"]).toBe(ADJUST_DIMENSION_COLUMNS.join(","));
@@ -92,11 +92,10 @@ describe("buildSyncReportParams（同步请求参数）", () => {
     }
   });
 
-  it("多项目账户加 app 维度与中文事件；单项目账户不加", () => {
+  it("多项目账户加 app 维度；单项目账户不加", () => {
     const philweb = buildSyncReportParams("a:b", "+08:00", PHILWEB);
     expect(philweb["dimensions"]).toBe("day,network,country_code,os_name,campaign_network,app");
-    expect(philweb["metrics"]).toMatch(/,注册_events,首充_events$/);
-    expect(buildSyncReportParams("a:b", "+08:00", PREMIER)).toEqual(buildSyncReportParams("a:b", "+08:00", PLAYMATE));
+    expect(buildSyncReportParams("a:b", "+08:00", PREMIER)["dimensions"]).toBe(buildSyncReportParams("a:b", "+08:00", PLAYMATE)["dimensions"]);
   });
 
   it("指标集含真实花费口径 cost/adjust_cost（修成本盲区）与新增漏斗/下载/DAU/反欺诈指标", () => {
@@ -108,7 +107,7 @@ describe("buildSyncReportParams（同步请求参数）", () => {
     ]) {
       expect(metrics).toContain(m);
     }
-    expect(metrics).toHaveLength(17);
+    expect(metrics).toHaveLength(19);
   });
 
   it("自定义时区原样透传", () => {
@@ -166,9 +165,9 @@ describe("buildDateRangeChunks（绝对区间按天分块）", () => {
 // ─── 应用包日表 data.adjust_daily_app_metrics ───
 
 describe("应用包日表同步", () => {
-  it("请求 day×app×network 三维三指标；单日分块合并为 30 天区间", () => {
+  it("请求 day×app×network 三维四指标；单日分块合并为 30 天区间", () => {
     expect(buildAppReportParams("a:b", "+08:00")).toEqual({
-      dimensions: "day,app,network", metrics: "installs,register_events,firstdeposit_events", date_period: "a:b", utc_offset: "+08:00",
+      dimensions: "day,app,network", metrics: "installs,register_events,firstdeposit_events,firstbet_events", date_period: "a:b", utc_offset: "+08:00",
       attribution_source: "first",
     });
     expect(mergeDayChunks(buildDayChunks(3))).toEqual(["-3d:-1d"]);
@@ -189,28 +188,38 @@ describe("项目归属", () => {
     expect(ADJUST_ACCOUNTS.flatMap((a) => a.projects.map((p) => p.project))).toEqual([...ADJUST_PROJECTS]);
   });
 
+  it("事件指标按账户取名：首充且投注在 PlayMate 与另两个账户的 id 不同，PhilWeb 另取 Hann 的中文事件", () => {
+    const events = (a: typeof PLAYMATE) =>
+      buildSyncReportParams("a:b", "+08:00", a)["metrics"]!.split(",").filter((m) => m.endsWith("_events"));
+    expect(events(PLAYMATE)).toEqual(["register_events", "firstdeposit_events", "recalldeposit_events", "firstbet_events", "firstdepositbet_events"]);
+    expect(events(PREMIER)).toEqual(["register_events", "firstdeposit_events", "recalldeposit_events", "firstbet_events", "firstdeposit bet_events"]);
+    expect(events(PHILWEB)).toEqual([
+      "register_events", "注册_events", "firstdeposit_events", "首充_events", "recalldeposit_events", "firstbet_events", "firstdeposit bet_events",
+    ]);
+  });
+
   it("toProjectRows：同项目不同应用合并；Hann 取中文事件；认不出的应用不落库", () => {
     const rec = (app: string, installs: number, extra: Record<string, unknown> = {}) =>
       ({ day: "2026-12-22", network: "Organic", country_code: "ph", os_name: "android", campaign_network: "", app, installs, ...extra });
     const { rows, unknownApps } = toProjectRows([
-      rec("ok-oppo", 10, { register_events: 5, firstdeposit_events: 2 }),
-      rec("ok-vivo", 7, { register_events: 1, firstdeposit_events: 1 }),
+      rec("ok-oppo", 10, { register_events: 5, firstdeposit_events: 2, firstbet_events: 8, "firstdeposit bet_events": 2 }),
+      rec("ok-vivo", 7, { register_events: 1, firstdeposit_events: 1, firstbet_events: 3, "firstdeposit bet_events": 1 }),
       rec("hannonline-ios", 4, { register_events: 99, "注册_events": 3, "首充_events": 2 }),
       rec("new-app", 100),
     ], PHILWEB);
     expect(unknownApps).toEqual(["new-app"]);
-    // 列序：project、5 维、impressions、clicks、installs …（注册为第 16 列，首存为第 17 列）
-    expect(rows.map((r) => [r[0], r[1], r[8], r[15], r[16]])).toEqual([
-      ["Okada", "2026-12-22", 17, 6, 3],
-      ["Hann", "2026-12-22", 4, 3, 2],
+    // 列序：project、5 维、impressions、clicks、installs …（注册为第 16 列，首存第 17，首次投注第 19，首充且投注第 20）
+    expect(rows.map((r) => [r[0], r[1], r[8], r[15], r[16], r[18], r[19]])).toEqual([
+      ["Okada", "2026-12-22", 17, 6, 3, 11, 3],
+      ["Hann", "2026-12-22", 4, 3, 2, 0, 0],
     ]);
   });
 });
 
 describe("runAdjustSync：逐账户取数、按项目×日替换", () => {
   const CSV: Record<string, string> = {
-    "31801": "day,app,network,installs,register_events,firstdeposit_events\n2026-12-22,IOS,Organic,10,5,3\n2026-12-22,,Organic,1,1,1\n",
-    "36048": "day,app,network,installs,register_events,firstdeposit_events\n2026-12-22,ios,Organic,20,6,4\n",
+    "31801": "day,app,network,installs,register_events,firstdeposit_events,firstbet_events\n2026-12-22,IOS,Organic,10,5,3,4\n2026-12-22,,Organic,1,1,1,1\n",
+    "36048": "day,app,network,installs,register_events,firstdeposit_events,firstbet_events\n2026-12-22,ios,Organic,20,6,4,8\n",
     "37300": "day,app,network,installs,register_events,firstdeposit_events,注册_events,首充_events\n2026-12-22,hannonline-ios,Organic,30,0,0,7,5\n2026-12-22,new-app,Organic,9,9,9,0,0\n",
   };
   const run = async (respond: (id: string) => Response) => {
@@ -235,9 +244,9 @@ describe("runAdjustSync：逐账户取数、按项目×日替换", () => {
       [["PT Gaming"], ["2026-12-22"]], [["Nustar"], ["2026-12-22"]], [["Okada", "FBM", "Hann", "NWR"], ["2026-12-22"]],
     ]));
     expect(calls("INSERT").map((c) => c.slice(1))).toEqual(expect.arrayContaining([
-      ["PT Gaming", "2026-12-22", "IOS", "Organic", 10, 5, 3],
-      ["Nustar", "2026-12-22", "ios", "Organic", 20, 6, 4],
-      ["Hann", "2026-12-22", "hannonline-ios", "Organic", 30, 7, 5],
+      ["PT Gaming", "2026-12-22", "IOS", "Organic", 10, 5, 3, 4],
+      ["Nustar", "2026-12-22", "ios", "Organic", 20, 6, 4, 8],
+      ["Hann", "2026-12-22", "hannonline-ios", "Organic", 30, 7, 5, 0],
     ]));
     expect(res.warnings).toEqual([expect.stringContaining("PhilWeb/new-app")]);
   });

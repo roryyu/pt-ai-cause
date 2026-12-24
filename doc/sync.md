@@ -149,18 +149,18 @@ LIMIT 10000
 
 每次都同步三个账户、六个项目（见 4.4），最多 4 个请求并行。
 
-1. **校验事件 slug**：逐账户请求 `/events`，确认 `register`、`firstdeposit`、`recalldeposit` 三个自定义事件还在（PhilWeb 另查 `注册`、`首充`）。
+1. **校验事件 slug**：逐账户请求 `/events`，确认 `register`、`firstdeposit`、`recalldeposit`、`firstbet` 和首充且投注（各账户 id 不同，见 4.4）五个自定义事件还在（PhilWeb 另查 `注册`、`首充`）。
    - 报告里的指标名是「事件 id + `_events`」。如果上游把事件改了名，对应指标会变成 0，所以这里先发告警。
    - 校验失败不阻断同步。
 2. **建表**：`ensureTable`。`--reset` 会先 DROP 再重建，用于主键变更或全量重新同步。
    - 兼容旧表：旧列名 `downloads` 会自动改名为 `reinstalls`。
-3. **按账户、按天拉 `/csv_report`**：5 个维度 `day, network, country_code, os_name, campaign_network`，17 个可加指标，`attribution_source=first`，`sort=-installs`。PhilWeb 账户另加 `app` 维度，用来区分项目，落库前按项目汇总。
+3. **按账户、按天拉 `/csv_report`**：5 个维度 `day, network, country_code, os_name, campaign_network`，19 个可加指标，`attribution_source=first`，`sort=-installs`。PhilWeb 账户另加 `app` 维度，用来区分项目，落库前按项目汇总。
    - 单次请求超时 90 秒；429、5xx 和网络异常会退避重试。
    - 返回 204 表示那天没有数据，跳过。
    - CSV 解析用 `connectors/csv.ts`，会去掉 BOM 并推断数值；`day`、`network`、`country_code` 为空的行会被剔除。
    - 按「项目 × 日」整体替换：同一事务内先删后插，每批 400 行。只覆盖写会残留上游修正后已消失的行。请求失败或没有数据时不删除旧数据。
-   - 随后另拉一份 `day, app, network`（安装、注册、首存，每次请求最多 30 天），写入 `data.adjust_daily_app_metrics`，供投放日报按包名归类；失败只告警，不影响主表。
-4. **挂载语义模型**：「Adjust 投放日指标」（`semantic_model_adjust_daily`，17 指标、6 维，含 `project`），先删后插。不按 `project` 筛选时是六个项目的合计。
+   - 随后另拉一份 `day, app, network`（安装、注册、首存、首投，每次请求最多 30 天），写入 `data.adjust_daily_app_metrics`，供投放日报与「pt options」文字日报按包名归类；失败只告警，不影响主表。
+4. **挂载语义模型**：「Adjust 投放日指标」（`semantic_model_adjust_daily`，19 指标、6 维，含 `project`），先删后插。不按 `project` 筛选时是六个项目的合计。
    - 关联已登记的 API 数据源「Adjust 报告服务」，用于血缘追溯。
 5. **登记口径指标**：写入 `cause.metrics`，包括基础指标和派生率目录（FD 转化率、CTR、eCPI 等，公式仅作口径说明）。
 6. **验证**：打印库内天数、行数、总安装、总首充、总花费。
@@ -200,6 +200,8 @@ LIMIT 10000
 
 - **查询时必须带 `project` 条件**，否则是六个项目的合计；不同项目有同名的 network 和应用（如 `Organic`、`Googleplay`）。
 - Hann 的事件用中文命名（`注册`、`首充`），同步时对应到 `register_cnt`、`first_deposit_cnt`。
+- 首充且投注事件的 id，PlayMate 是 `firstdepositbet`，另两个账户是带空格的 `firstdeposit bet`。请求账户内不存在的事件会使整个请求返回 400，所以指标名按账户分别取（`accountSlugs`）。
+- `first_bet_cnt` 是事件数，Okada、FBM、NWR 多于注册数（2026-12 实测），原因待埋点方确认，不能当作新增用户数。Hann 没有 FirstBet 数据；FBM、Hann 没有首充且投注数据。
 - 接入时 Okada、FBM、Hann 没有复充事件数据，`recall_deposit_cnt` 为 0。
 - PhilWeb 新建应用的前缀对不上时，数据不落库并告警，在 `adjust-projects.ts` 补上前缀后重跑。
 - `/api/v1/daily-metrics` 只取 `PT Gaming`，投放日报按项目各出一份。
@@ -280,7 +282,7 @@ LIMIT 10000
 **`data.adjust_daily_metrics`**：本地 675,468 行，2026-10-01 至 2026-12-13，264 个 network
 - 主键：`project, stat_date, network, country_code, os_name, campaign_network`
 - 索引：`idx_adm_date`、`idx_adm_network`
-- 由 `ensureTable` 建表；`project` 列由迁移 `20261224100000_adjust_tables_project` 加入
+- 由 `ensureTable` 建表；`project` 列由迁移 `20261224100000_adjust_tables_project` 加入，`first_bet_cnt`、`first_deposit_bet_cnt` 由 `20261224120000_adjust_first_bet` 加入
 
 | 列 | 上游 slug | 类型 | 含义 |
 | --- | --- | --- | --- |
@@ -299,6 +301,8 @@ LIMIT 10000
 | `register_cnt` | `register_events` | BIGINT | 注册 |
 | `first_deposit_cnt` | `firstdeposit_events` | BIGINT | 首充（FD） |
 | `recall_deposit_cnt` | `recalldeposit_events` | BIGINT | 复充（RD） |
+| `first_bet_cnt` | `firstbet_events` | BIGINT | 首次投注（FirstBet），口径注意见 4.4 |
+| `first_deposit_bet_cnt` | `firstdepositbet_events` / `firstdeposit bet_events` | BIGINT | 首充且投注 |
 | `daus` | `daus` | BIGINT | 日活 |
 | `rejected_installs` | 同名 | BIGINT | 反欺诈拒绝的安装 |
 | `cost` / `adjust_cost` / `network_cost` | 同名 | NUMERIC(18,4) | 总花费 / Adjust 归因花费 / 渠道上报花费（恒为 0） |
@@ -308,7 +312,7 @@ LIMIT 10000
 | 使用方 | Google Ads | Adjust |
 | --- | --- | --- |
 | 语义层（`cause.semantic_models`、`cause.metrics`） | 7 个模型，[google-ads-semantic.ts](../lib/server/integrations/google-ads-semantic.ts) | 1 个模型，在 `adjust-sync.ts` 第 4、5 步 |
-| /ask 本地 SQL 白名单 | `GOOGLE_ADS_LOCAL_TABLES`，[data-operators.ts](../lib/server/operators/data-operators.ts)。总开关 `ASK_LOCAL_SQL_ENABLED` 关闭时，这些表仍可查 | Adjust API 源的查询缓存与分解落库受 `ADJUST_QUERY_CACHE_ENABLED` 控制（默认关闭）；定时同步本身不受它影响 |
+| /ask 本地 SQL 白名单 | `GOOGLE_ADS_LOCAL_TABLES`，[data-operators.ts](../lib/server/operators/data-operators.ts)。总开关 `ASK_LOCAL_SQL_ENABLED` 关闭时，这些表仍可查 | Adjust API 源的查询缓存与分解落库受 `ADJUST_QUERY_CACHE_ENABLED` 控制（默认关闭）；定时同步本身不受它影响。`/ask` 不查任何 Adjust 数据：`adjust_daily_*` 表与 `cause.api_query_cache` 一律拦截（`agent-api/service.ts`），与总开关无关 |
 | /ask 提示词与工具说明 | [prompts.ts](../lib/server/agents/prompts.ts) `GOOGLE_ADS_LOCAL_GUIDE`、[tools.ts](../lib/server/agents/tools.ts) | 同上两个文件 |
 | MCP 明细直查 | `googleAdsDetail`（[google-ads-detail.ts](../lib/server/integrations/google-ads-detail.ts)、[google-ads-detail-scope.ts](../lib/server/integrations/google-ads-detail-scope.ts)、[mcp/protocol.ts](../mcp/protocol.ts)） | — |
 | 直查 API | `app/api/v1/daily-metrics-google*`（日报、明细、关键词、素材、搜索词、tCPA、转化说明） | `app/api/v1/daily-metrics` |

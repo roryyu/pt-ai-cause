@@ -3,8 +3,7 @@ import { prisma } from "@/lib/db";
 import { env } from "@/lib/env";
 import { ApiError, handleApiError, ok, readJson, requireActor } from "@/lib/server/api-runtime";
 import { newId } from "@/lib/server/ids";
-import { normalizeRecipient } from "@/lib/server/reports/daily-report-delivery";
-import { ADJUST_PROJECTS } from "@/lib/server/integrations/adjust-projects";
+import { DAILY_REPORTS, normalizeRecipient } from "@/lib/server/reports/daily-report-delivery";
 import { DEFAULT_PROJECTS, ProjectsSchema, SUBSCRIPTION_SELECT, presentSubscription } from "@/lib/server/reports/report-subscriptions";
 
 export const runtime = "nodejs";
@@ -19,7 +18,7 @@ const CreateSubscriptionSchema = z.object({
 
 /**
  * GET /api/v1/report-subscriptions — 每日数据报告订阅列表
- * 附带可选项目 projects 与 Lark 配置状态：larkConfigured（凭据是否齐全，决定能否「立即发送」）、scheduleEnabled（定时发送开关）
+ * 附带可选日报 projects（六个项目与「pt options」） 与 Lark 配置状态：larkConfigured（凭据是否齐全，决定能否「立即发送」）、scheduleEnabled（定时发送开关）
  */
 export async function GET(request: Request) {
   try {
@@ -27,7 +26,7 @@ export async function GET(request: Request) {
     const subscriptions = await prisma.reportSubscription.findMany({ orderBy: { createdAt: "asc" }, select: SUBSCRIPTION_SELECT });
     return ok({
       subscriptions: subscriptions.map(presentSubscription),
-      projects: ADJUST_PROJECTS,
+      projects: DAILY_REPORTS,
       larkConfigured: Boolean(env.LARK_APP_ID && env.LARK_APP_SECRET),
       scheduleEnabled: env.LARK_REPORT_ENABLED,
     });

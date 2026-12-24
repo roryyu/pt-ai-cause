@@ -131,18 +131,22 @@ const sumWindows = (parts: WindowCounts[]): WindowCounts => {
   return out;
 };
 
+/** 首存门槛：近 60 天首充合计 > 0 的 network（规范化名称），跨应用包汇总，废弃包先排除 */
+export function depositingNetworks(adjust: AdjustAppFact[], endDate: string): Set<string> {
+  const lookbackFrom = addDays(endDate, -(LOOKBACK_DAYS - 1));
+  const out = new Set<string>();
+  for (const f of adjust) {
+    if (f.firstDeposits > 0 && f.statDate >= lookbackFrom && f.statDate <= endDate && !isDeprecatedApp(f.app)) {
+      out.add(normalizeName(f.network));
+    }
+  }
+  return out;
+}
+
 /** 归类并汇总（纯函数，便于单测） */
 export function assembleChannelOverview(endDate: string, adjust: AdjustAppFact[], googleH5: GoogleH5Fact[], project: AdjustProject = PT_GAMING): ChannelOverview {
   const windows = computeOverviewWindows(endDate);
-  const lookbackFrom = addDays(endDate, -(LOOKBACK_DAYS - 1));
-
-  // 首存门槛：按 network 跨应用包汇总，废弃包先排除
-  const depositors = new Set<string>();
-  for (const f of adjust) {
-    if (f.firstDeposits > 0 && f.statDate >= lookbackFrom && f.statDate <= endDate && !isDeprecatedApp(f.app)) {
-      depositors.add(normalizeName(f.network));
-    }
-  }
+  const depositors = depositingNetworks(adjust, endDate);
 
   // 渠道 → 子项名 → 各周期合计；OEM 另按厂商汇总一份
   type GroupKey = AdjustChannel | "Google Ads-H5" | "oem-vendor";
@@ -224,7 +228,7 @@ function requiredDates(w: OverviewWindows): string[] {
   return [...new Set([w.prevMonth, w.month, w.prevWeek, w.week, w.dayBefore].flatMap(listDates))].sort();
 }
 
-function assertComplete(source: string, have: Iterable<string>, need: string[], hint: string): void {
+export function assertComplete(source: string, have: Iterable<string>, need: string[], hint: string): void {
   const set = new Set(have);
   const missing = need.filter((d) => !set.has(d));
   if (missing.length) {
@@ -232,45 +236,53 @@ function assertComplete(source: string, have: Iterable<string>, need: string[], 
   }
 }
 
+/** 某项目的 Adjust 日×应用包×渠道明细；firstBets 供「pt options」日报用 */
+export const loadAdjustAppFacts = (project: AdjustProject, from: string, to: string) =>
+  prisma.$queryRawUnsafe<Array<AdjustAppFact & { firstBets: number }>>(
+    `SELECT to_char(stat_date, 'YYYY-MM-DD') AS "statDate", app, network,
+            installs::float8 AS installs, register_cnt::float8 AS registers, first_deposit_cnt::float8 AS "firstDeposits",
+            first_bet_cnt::float8 AS "firstBets"
+       FROM data.adjust_daily_app_metrics
+      WHERE project = $3 AND stat_date BETWEEN $1::date AND $2::date`,
+    from,
+    to,
+    project,
+  );
+
+/** 某项目的 Google Ads-H5 日×Campaign 明细。应用广告系列（MULTI_CHANNEL）属于 Google Ads-App，由 Adjust 统计，这里排除 */
+export const loadGoogleH5Facts = (project: AdjustProject, from: string, to: string) => {
+  const ads = GOOGLE_ADS_PROJECTS[project];
+  return prisma.$queryRawUnsafe<GoogleH5Fact[]>(
+    `SELECT to_char(e.stat_date, 'YYYY-MM-DD') AS "statDate", e.campaign_name AS "campaignName",
+            COALESCE(SUM(e.all_conversions) FILTER (WHERE e.action_aliasname = ANY($3::text[])), 0)::float8 AS installs,
+            COALESCE(SUM(e.all_conversions) FILTER (WHERE e.action_name = ANY($4::text[])), 0)::float8 AS registers,
+            COALESCE(SUM(e.all_conversions) FILTER (WHERE e.action_name = ANY($5::text[])), 0)::float8 AS "firstDeposits"
+       FROM data.google_ads_daily_event_metrics e
+      WHERE e.stat_date BETWEEN $1::date AND $2::date
+        AND e.customer_id = ANY($6::text[])
+        AND NOT EXISTS (
+          SELECT 1 FROM data.google_ads_daily_metrics m
+           WHERE m.customer_id = e.customer_id AND m.campaign_id = e.campaign_id
+             AND m.advertising_channel_type = 'MULTI_CHANNEL')
+      GROUP BY e.stat_date, e.campaign_name`,
+    from,
+    to,
+    [...ads.installAliases],
+    [...ads.registerActions],
+    [...ads.firstDepositActions],
+    [...ads.customerIds],
+  );
+};
+
 /** 从库中取某项目的数据并组装 */
 export async function loadChannelOverview(endDate: string, project: AdjustProject = PT_GAMING): Promise<ChannelOverview> {
   const windows = computeOverviewWindows(endDate);
   const need = requiredDates(windows);
   const lookbackFrom = addDays(endDate, -(LOOKBACK_DAYS - 1));
   const from = need[0]! < lookbackFrom ? need[0]! : lookbackFrom;
-
-  const ads = GOOGLE_ADS_PROJECTS[project];
   const [adjust, google] = await Promise.all([
-    prisma.$queryRawUnsafe<AdjustAppFact[]>(
-      `SELECT to_char(stat_date, 'YYYY-MM-DD') AS "statDate", app, network,
-              installs::float8 AS installs, register_cnt::float8 AS registers, first_deposit_cnt::float8 AS "firstDeposits"
-         FROM data.adjust_daily_app_metrics
-        WHERE project = $3 AND stat_date BETWEEN $1::date AND $2::date`,
-      from,
-      endDate,
-      project,
-    ),
-    // 应用广告系列（MULTI_CHANNEL）属于 Google Ads-App，由 Adjust 统计，这里排除
-    prisma.$queryRawUnsafe<GoogleH5Fact[]>(
-      `SELECT to_char(e.stat_date, 'YYYY-MM-DD') AS "statDate", e.campaign_name AS "campaignName",
-              COALESCE(SUM(e.all_conversions) FILTER (WHERE e.action_aliasname = ANY($3::text[])), 0)::float8 AS installs,
-              COALESCE(SUM(e.all_conversions) FILTER (WHERE e.action_name = ANY($4::text[])), 0)::float8 AS registers,
-              COALESCE(SUM(e.all_conversions) FILTER (WHERE e.action_name = ANY($5::text[])), 0)::float8 AS "firstDeposits"
-         FROM data.google_ads_daily_event_metrics e
-        WHERE e.stat_date BETWEEN $1::date AND $2::date
-          AND e.customer_id = ANY($6::text[])
-          AND NOT EXISTS (
-            SELECT 1 FROM data.google_ads_daily_metrics m
-             WHERE m.customer_id = e.customer_id AND m.campaign_id = e.campaign_id
-               AND m.advertising_channel_type = 'MULTI_CHANNEL')
-        GROUP BY e.stat_date, e.campaign_name`,
-      need[0]!,
-      endDate,
-      [...ads.installAliases],
-      [...ads.registerActions],
-      [...ads.firstDepositActions],
-      [...ads.customerIds],
-    ),
+    loadAdjustAppFacts(project, from, endDate),
+    loadGoogleH5Facts(project, need[0]!, endDate),
   ]);
 
   assertComplete("Adjust 应用包日表", adjust.map((r) => r.statDate), need,

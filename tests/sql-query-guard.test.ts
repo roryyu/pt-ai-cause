@@ -61,19 +61,24 @@ beforeEach(() => {
 });
 
 describe("sql_query 本地总开关开启", () => {
-  it("adjust_daily_metrics 不在问答查询范围内：拒绝且不执行 SQL", async () => {
+  it.each([
+    "SELECT campaign_network, SUM(clicks) FROM data.adjust_daily_metrics WHERE campaign_network ILIKE '%xc%' GROUP BY 1",
+    "SELECT app, SUM(installs) FROM data.adjust_daily_app_metrics GROUP BY 1",
+    'SELECT * FROM "data"."ADJUST_DAILY_APP_METRICS"',
+    "SELECT * FROM adjust_daily_future_metrics",
+    "SELECT body FROM cause.api_query_cache",
+  ])("Adjust 数据不在问答查询范围内：拒绝且不执行 SQL（%s）", async (sql) => {
     const ctx = makeCtx();
-    const out = await createSqlQueryTool(ctx).invoke({
-      sql: "SELECT campaign_network, SUM(clicks) FROM data.adjust_daily_metrics WHERE campaign_network ILIKE '%xc%' GROUP BY 1",
-    });
+    const out = await createSqlQueryTool(ctx).invoke({ sql });
     const parsed = JSON.parse(out as string);
     expect(parsed.error).toContain("不在问答查询范围内");
     expect(queryMock).not.toHaveBeenCalled();
     expect(ctx.dataFindings.sql).toHaveLength(0);
   });
 
-  it("inspect_schema 隐藏 adjust_daily_metrics，其他表照常可见", async () => {
+  it("inspect_schema 隐藏全部 Adjust 表，其他表照常可见", async () => {
     introspectMock.mockResolvedValue([
+      { table: "adjust_daily_app_metrics", columns: [{ name: "installs", dataType: "bigint" }] },
       { table: "adjust_daily_metrics", columns: [{ name: "clicks", dataType: "bigint" }] },
       { table: "channel_daily_metrics", columns: [{ name: "clicks", dataType: "bigint" }] },
     ] as never);

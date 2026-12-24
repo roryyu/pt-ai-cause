@@ -1,5 +1,5 @@
 /**
- * 每日投放日报的生成与 Lark 投递：六个项目各一份，互相独立
+ * 每日投放日报的生成与 Lark 投递：六个项目各一份，另有「pt options」文字日报（pt-options.ts），互相独立
  *
  * 职责边界：Decision 经 Lark 发「转化率告警」，Cause 经 Lark 发「数据分析日报」，两边各自持有 Lark 客户端与凭据。
  *
@@ -7,6 +7,7 @@
  *   0. 按项目依次执行下列步骤，每个项目只发给选了它的收件人；某个项目失败不影响其他项目
  *   1. 当日都已送达则不取数；否则由 channel-overview.ts 一次取数，得到综述文字、总体情况图与详细数据 PDF
  *   2. 每个收件人（邮箱私聊，或 oc_ 开头的群 ID 发到群里）依次收到：综述 → 总体情况图 → 详细数据 PDF
+ *      「pt options」只有一条文字消息，没有图和 PDF
  *      图片截图或上传失败时只跳过图片；日报生成失败（如缺数据）时全部待发收件人记为失败，补数后重跑即可
  *   3. 成功后在 .deliveries/lark-reports/<日期>/ 按「收件人 + 项目」落标记文件，同日重跑跳过已送达的（force 强制重发）
  * 去重：每条消息的 uuid 由「日期 + 项目 + 收件人 + 消息类型」确定性生成，失败重试复用同一 uuid，
@@ -22,7 +23,12 @@ import { isChatId, type createLarkClient } from "@/lib/server/integrations/lark"
 import { renderChannelDetailHtml } from "./channel-detail-report";
 import { loadChannelOverview, renderChannelOverviewHtml } from "./channel-overview";
 import { H5_MISSING_NOTE, summarizeOverview, summaryTitle } from "./overview-summary";
+import { PT_OPTIONS, loadPtOptions, renderPtOptionsText } from "./pt-options";
 import type { CompleteFn } from "./report-summary";
+
+/** 可订阅的日报，按发送顺序：六个项目的投放日报 + 「pt options」文字日报 */
+export const DAILY_REPORTS = [...ADJUST_PROJECTS, PT_OPTIONS] as const;
+export type DailyReportName = (typeof DAILY_REPORTS)[number];
 
 /** 标记文件根目录（服务器上 .deliveries 为持久化 bind mount） */
 export const DEFAULT_MARKER_DIR = join(process.cwd(), ".deliveries", "lark-reports");
@@ -36,6 +42,13 @@ export interface DailyReport {
   summary: string;
   pdf: { fileName: string; data: Uint8Array };
   image?: { fileName: string; data: Uint8Array };
+}
+
+/** 只有一条文字消息的日报 */
+export interface TextReport {
+  project: typeof PT_OPTIONS;
+  endDate: string;
+  text: string;
 }
 
 export interface RenderOptions {
@@ -68,6 +81,12 @@ export async function buildDailyReport(endDate: string, project: AdjustProject, 
     project, endDate, summary: o.h5Missing ? `${summary.text}\n\n${H5_MISSING_NOTE}` : summary.text, image,
     pdf: { fileName: `${projectSlug(project)}-channel-detail-${endDate}.pdf`, data: pdf! },
   };
+}
+
+/** 按名称生成日报：项目投放日报，或「pt options」文字日报 */
+export async function buildReport(endDate: string, name: DailyReportName, opts: RenderOptions = {}): Promise<DailyReport | TextReport> {
+  if (name !== PT_OPTIONS) return buildDailyReport(endDate, name, opts);
+  return { project: name, endDate, text: renderPtOptionsText(await loadPtOptions(endDate)) };
 }
 
 /** 规范化收件人：Lark 群 ID（oc_ 开头）原样保留；邮箱去空白、转小写并校验。非法时抛 400 */
@@ -110,7 +129,7 @@ export interface RecipientResult {
 
 export interface RunDeliveryOptions extends RenderOptions {
   endDate: string;
-  project: AdjustProject;
+  project: DailyReportName;
   /** 收件人：邮箱或 Lark 群 ID */
   recipients: string[];
   client: LarkReportClient;
@@ -122,14 +141,14 @@ export interface RunDeliveryOptions extends RenderOptions {
   /** 重试等待（毫秒），测试时可置 0 */
   backoffMs?: number;
   now?: () => Date;
-  /** 日报生成实现（默认 buildDailyReport），测试可注入 */
-  build?: (endDate: string, project: AdjustProject, opts: RenderOptions) => Promise<DailyReport>;
+  /** 日报生成实现（默认 buildReport），测试可注入 */
+  build?: (endDate: string, project: DailyReportName, opts: RenderOptions) => Promise<DailyReport | TextReport>;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const errorText = (e: unknown) => (e instanceof ApiError ? `${e.code}: ${e.message}` : e instanceof Error ? e.message : String(e));
 /** 标记文件：PT Gaming 沿用只含收件人的旧文件名，升级当天重跑不会重发 */
-const markerPath = (dir: string, date: string, project: AdjustProject, email: string) =>
+const markerPath = (dir: string, date: string, project: DailyReportName, email: string) =>
   join(dir, date, `${createHash("sha256").update(project === PT_GAMING ? email : `${email}|${project}`).digest("hex").slice(0, 16)}.json`);
 
 async function alreadySent(path: string): Promise<boolean> {
@@ -140,7 +159,7 @@ async function alreadySent(path: string): Promise<boolean> {
   }
 }
 
-/** 生成一个项目的日报并逐个发送「综述 → 总体情况图 → PDF」；单个收件人失败不影响其他人，结果按传入顺序返回 */
+/** 生成一份日报并逐个发送「综述 → 总体情况图 → PDF」（文字日报只发一条文字）；单个收件人失败不影响其他人，结果按传入顺序返回 */
 export async function runDailyReportDelivery(opts: RunDeliveryOptions): Promise<RecipientResult[]> {
   const { endDate, project, client } = opts;
   const dir = opts.markerDir ?? DEFAULT_MARKER_DIR;
@@ -175,9 +194,9 @@ export async function runDailyReportDelivery(opts: RunDeliveryOptions): Promise<
   }
   if (!pending.length) return inOrder();
 
-  let report: DailyReport;
+  let report: DailyReport | TextReport;
   try {
-    report = await (opts.build ?? buildDailyReport)(endDate, project, opts);
+    report = await (opts.build ?? buildReport)(endDate, project, opts);
   } catch (e) {
     const error = `日报生成失败：${errorText(e)}`;
     log(`❌ ${error}`);
@@ -186,9 +205,13 @@ export async function runDailyReportDelivery(opts: RunDeliveryOptions): Promise<
   }
 
   // 文件与图片各上传一次，key 发给所有收件人；图片上传失败不拖累综述与 PDF
-  const { pdf, image } = report;
-  const fileKey = await withRetry(`上传 ${pdf.fileName}`, () => client.uploadFile({ fileName: pdf.fileName, fileType: "pdf", data: pdf.data }));
+  let fileKey: string | undefined;
   let imageKey: string | undefined;
+  if (!("text" in report)) {
+    const { pdf } = report;
+    fileKey = await withRetry(`上传 ${pdf.fileName}`, () => client.uploadFile({ fileName: pdf.fileName, fileType: "pdf", data: pdf.data }));
+  }
+  const image = "text" in report ? undefined : report.image;
   if (image) {
     try {
       imageKey = await withRetry(`上传 ${image.fileName}`, () => client.uploadImage(image));
@@ -196,7 +219,8 @@ export async function runDailyReportDelivery(opts: RunDeliveryOptions): Promise<
       log(`⚠️ ${image.fileName} 上传失败，本次不发送该图：${errorText(e)}`);
     }
   }
-  const text = buildReportText(report, imageKey !== undefined);
+  const text = "text" in report ? report.text : buildReportText(report, imageKey !== undefined);
+  const sentParts = "text" in report ? "文字日报" : `综述${imageKey ? " + 总体情况图" : ""} + PDF`;
 
   for (const email of pending) {
     const uuid = (type: string) => reportUuid("cause-daily-report", endDate, project, email, type, salt);
@@ -206,10 +230,13 @@ export async function runDailyReportDelivery(opts: RunDeliveryOptions): Promise<
         const key = imageKey;
         messageIds.push((await withRetry(`${email} 总体情况图`, () => client.sendImage({ email, imageKey: key, uuid: uuid("image") }))).messageId);
       }
-      messageIds.push((await withRetry(`${email} PDF`, () => client.sendFile({ email, fileKey, uuid: uuid("pdf") }))).messageId);
+      if (fileKey) {
+        const key = fileKey;
+        messageIds.push((await withRetry(`${email} PDF`, () => client.sendFile({ email, fileKey: key, uuid: uuid("pdf") }))).messageId);
+      }
       await mkdir(join(dir, endDate), { recursive: true });
       await writeFile(markerPath(dir, endDate, project, email), JSON.stringify({ status: "sent", project, email, endDate, sentAt: now().toISOString(), messageIds }, null, 2));
-      log(`✅ ${email}：${project} 已发送综述${imageKey ? " + 总体情况图" : ""} + PDF`);
+      log(`✅ ${email}：${project} 已发送${sentParts}`);
       results.set(email, { email, status: "sent", messageIds });
     } catch (e) {
       log(`❌ ${email}：${project} 发送失败（${errorText(e)}）`);
@@ -219,10 +246,10 @@ export async function runDailyReportDelivery(opts: RunDeliveryOptions): Promise<
   return inOrder();
 }
 
-/** 收件人及其选择的项目 */
+/** 收件人及其选择的日报 */
 export interface ProjectRecipient {
   email: string;
-  projects: readonly AdjustProject[];
+  projects: readonly DailyReportName[];
 }
 
 /** 某收件人各项目的发送结果；status 为汇总：有失败即 failed，否则有送达即 sent */
@@ -230,15 +257,15 @@ export interface ProjectDeliveryResult {
   email: string;
   status: RecipientResult["status"];
   error?: string;
-  projects: Array<Omit<RecipientResult, "email"> & { project: AdjustProject }>;
+  projects: Array<Omit<RecipientResult, "email"> & { project: DailyReportName }>;
 }
 
-/** 依次执行各项目的日报任务，每个项目只发给选了它的收件人；没有人选的项目不取数 */
+/** 依次执行各日报任务，每份只发给选了它的收件人；没有人选的不取数 */
 export async function runProjectDeliveries(
   opts: Omit<RunDeliveryOptions, "project" | "recipients"> & { recipients: readonly ProjectRecipient[] },
 ): Promise<ProjectDeliveryResult[]> {
   const byEmail = new Map<string, ProjectDeliveryResult["projects"]>(opts.recipients.map((r) => [r.email, []]));
-  for (const project of ADJUST_PROJECTS) {
+  for (const project of DAILY_REPORTS) {
     const emails = opts.recipients.filter((r) => r.projects.includes(project)).map((r) => r.email);
     if (!emails.length) continue;
     opts.log?.(`【${project}】收件人 ${emails.length} 个`);

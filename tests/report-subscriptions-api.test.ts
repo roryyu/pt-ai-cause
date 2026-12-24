@@ -62,7 +62,7 @@ describe("列表与绑定", () => {
   it("列表附带 Lark 凭据与定时开关状态", async () => {
     db.findMany.mockResolvedValueOnce([{ id: "s1", email: "ceo@corp.com" }]);
     const json = await (await GET(req(undefined, "GET"))).json();
-    expect(json.data).toEqual({ subscriptions: [{ id: "s1", email: "ceo@corp.com" }], projects: ["PT Gaming", "Nustar", "Okada", "FBM", "Hann", "NWR"], larkConfigured: true, scheduleEnabled: false });
+    expect(json.data).toEqual({ subscriptions: [{ id: "s1", email: "ceo@corp.com" }], projects: ["PT Gaming", "Nustar", "Okada", "FBM", "Hann", "NWR", "pt options"], larkConfigured: true, scheduleEnabled: false });
   });
 
   it("绑定：邮箱转小写入库，记录创建人", async () => {
@@ -86,8 +86,8 @@ describe("列表与绑定", () => {
   it("选择项目：去重并按固定顺序保存；空列表或未知项目 400", async () => {
     db.findUnique.mockResolvedValueOnce(null);
     db.create.mockImplementationOnce(async ({ data }) => data);
-    expect((await POST(req({ email: "a@corp.com", projects: ["NWR", "PT Gaming", "NWR"] }))).status).toBe(201);
-    expect(db.create.mock.calls[0]![0].data.projects).toEqual(["PT Gaming", "NWR"]);
+    expect((await POST(req({ email: "a@corp.com", projects: ["pt options", "NWR", "PT Gaming", "NWR"] }))).status).toBe(201);
+    expect(db.create.mock.calls[0]![0].data.projects).toEqual(["PT Gaming", "NWR", "pt options"]);
     expect((await POST(req({ email: "a@corp.com", projects: [] }))).status).toBe(400);
     expect((await POST(req({ email: "a@corp.com", projects: ["其他"] }))).status).toBe(400);
 

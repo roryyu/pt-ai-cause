@@ -35,9 +35,16 @@ export const ADJUST_ACCOUNTS: readonly AdjustAccount[] = [
   },
 ];
 
-/** 事件名与其他项目不同的项目：标准指标 slug → 该项目实际的 slug（Hann 的事件用中文命名） */
+/** 「首充且投注」事件：PlayMate 账户的 id 是 firstdepositbet，另两个账户是带空格的 firstdeposit bet */
+const DEPOSIT_BET = { firstdepositbet_events: "firstdeposit bet_events" } as const;
+
+/** 事件名与标准指标 slug（以 PlayMate 为准）不同的项目：标准 slug → 该项目实际的 slug（Hann 的事件用中文命名） */
 export const PROJECT_EVENT_SLUGS: Partial<Record<AdjustProject, Readonly<Record<string, string>>>> = {
-  Hann: { register_events: "注册_events", firstdeposit_events: "首充_events" },
+  Nustar: DEPOSIT_BET,
+  Okada: DEPOSIT_BET,
+  FBM: DEPOSIT_BET,
+  Hann: { register_events: "注册_events", firstdeposit_events: "首充_events", ...DEPOSIT_BET },
+  NWR: DEPOSIT_BET,
 };
 
 /** 账户是否含多个项目（需要应用名才能区分） */
@@ -50,9 +57,9 @@ export function projectOfApp(account: AdjustAccount, app: string): AdjustProject
   return account.projects.find((p) => p.appPrefix && name.startsWith(p.appPrefix))?.project ?? null;
 }
 
-/** 账户需要额外请求的事件指标 slug */
-export const extraEventSlugs = (account: AdjustAccount): string[] =>
-  account.projects.flatMap((p) => Object.values(PROJECT_EVENT_SLUGS[p.project] ?? {}));
+/** 把标准指标 slug 换成该账户实际要请求的 slug（各项目取并集）；请求账户内不存在的事件会使整个请求返回 400 */
+export const accountSlugs = (account: AdjustAccount, slugs: readonly string[]): string[] =>
+  [...new Set(slugs.flatMap((slug) => account.projects.map((p) => PROJECT_EVENT_SLUGS[p.project]?.[slug] ?? slug)))];
 
 /** 取某项目的指标值：事件名不同的项目换用自己的 slug */
 export const metricValue = (record: Record<string, unknown>, project: AdjustProject, slug: string): unknown =>

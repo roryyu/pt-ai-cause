@@ -152,7 +152,9 @@ describe("发送流程", () => {
 });
 
 describe("按项目发送", () => {
-  const build = vi.fn<NonNullable<RunDeliveryOptions["build"]>>(async (_date, project) => ({ ...report, project, pdf: { ...report.pdf, fileName: `${project}.pdf` } }));
+  const build = vi.fn<NonNullable<RunDeliveryOptions["build"]>>(async (_date, project) => project === "pt options"
+    ? { project, endDate, text: "【2026年12月13日】\nOrganic Traffic" }
+    : { ...report, project, pdf: { ...report.pdf, fileName: `${project}.pdf` } });
   const run = (client: LarkReportClient, recipients: Parameters<typeof runProjectDeliveries>[0]["recipients"], extra = {}) =>
     runProjectDeliveries({ endDate, recipients, client, markerDir: dir, backoffMs: 0, build, ...extra });
   beforeEach(() => { build.mockClear(); });
@@ -181,6 +183,17 @@ describe("按项目发送", () => {
     expect(second!.projects.map((p) => p.status)).toEqual(["sent", "skipped"]);
     expect(second!.status).toBe("sent");
     expect(again.sendText).toHaveBeenCalledTimes(1);
+  });
+
+  it("pt options 只发一条文字，不上传图和 PDF；与 PT Gaming 分别记录，同日重跑跳过", async () => {
+    const client = fakeClient();
+    const who = [{ email: "a@x.com", projects: ["pt options"] as const }];
+    expect((await run(client, who))[0]).toMatchObject({ status: "sent", projects: [{ project: "pt options", status: "sent", messageIds: ["om_1"] }] });
+    expect(client.sendText.mock.calls.map((c) => c[0].text)).toEqual(["【2026年12月13日】\nOrganic Traffic"]);
+    for (const f of [client.uploadFile, client.uploadImage, client.sendFile, client.sendImage]) expect(f).not.toHaveBeenCalled();
+
+    const [again] = await run(client, [{ email: "a@x.com", projects: ["pt options", "PT Gaming"] }]);
+    expect(again!.projects.map((p) => [p.project, p.status])).toEqual([["PT Gaming", "sent"], ["pt options", "skipped"]]);
   });
 
   it("PDF 上传失败只算该项目失败，继续下一个项目", async () => {

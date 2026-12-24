@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
 /**
  * 报告订阅（每日数据报告的收件人管理）
  * 绑定接收 PDF 日报的企业邮箱（机器人私聊）或 Lark 群 ID（oc_ 开头，发到群里）；
- * 每个收件人可选接收哪些项目，每个项目各发一份日报。
+ * 每个收件人可选接收哪些日报：六个项目各一份（综述、图、PDF），另有「pt options」文字日报。
  * 每日定时发送（scripts/send-daily-reports.ts）发给启用的订阅，「立即发送」走同一链路并强制重发。
  * 数据来源：/api/v1/report-subscriptions。
  */
@@ -36,7 +36,7 @@ interface Subscription {
 
 interface ListResponse {
   subscriptions: Subscription[];
-  /** 可选项目，按固定顺序 */
+  /** 可选日报，按固定顺序 */
   projects: string[];
   larkConfigured: boolean;
   scheduleEnabled: boolean;
@@ -93,7 +93,7 @@ function Check({ checked, onChange, label, disabled }: { checked: boolean; onCha
   );
 }
 
-/** 项目多选：至少保留一个 */
+/** 日报多选：至少保留一个 */
 function ProjectPicker({ options, value, onChange, disabled, label }: {
   options: string[];
   value: string[];
@@ -112,7 +112,7 @@ function ProjectPicker({ options, value, onChange, disabled, label }: {
             type="button"
             aria-pressed={on}
             disabled={disabled || last}
-            title={last ? "至少保留一个项目" : undefined}
+            title={last ? "至少保留一份日报" : undefined}
             onClick={() => onChange(options.filter((x) => (x === p ? !on : value.includes(x))))}
             className={cn("whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors", last ? "cursor-not-allowed" : "disabled:opacity-50")}
             style={on
@@ -182,7 +182,7 @@ export function ReportSubscriptionsClient() {
     setAdding(false);
   };
 
-  /** 行内修改：启用定时发送、接收的项目 */
+  /** 行内修改：启用定时发送、接收的日报 */
   const patch = async (s: Subscription, change: Partial<Pick<Subscription, "enabled" | "projects">>) => {
     setBusyId(s.id);
     const json = await apiFetch<Subscription>(`/api/v1/report-subscriptions/${s.id}`, {
@@ -232,7 +232,7 @@ export function ReportSubscriptionsClient() {
       setError("没有可发送的订阅（全部发送只发给已启用定时发送的收件人）");
       return;
     }
-    const who = targets.length === 1 ? `${targets[0]!.email}（${targets[0]!.projects.join("、")}）` : `${targets.length} 个收件人（各自所选项目）`;
+    const who = targets.length === 1 ? `${targets[0]!.email}（${targets[0]!.projects.join("、")}）` : `${targets.length} 个收件人（各自所选日报）`;
     if (!window.confirm(`立即把截至 ${endDate} 的日报经 Lark 发送给 ${who}？\n当天已发送过也会再发一次。`)) return;
     const ids = targets.map((s) => s.id);
     const keys = targets.map((s) => sentKey(endDate, s));
@@ -270,7 +270,7 @@ export function ReportSubscriptionsClient() {
           报告订阅
         </h1>
         <p className="mt-0.5 text-sm" style={{ color: "var(--muted)" }}>
-          绑定接收每日投放日报的企业邮箱（机器人私聊）或 Lark 群 ID（发到群里，需先把机器人拉进群），每个项目各发一份：综述、渠道总体情况图和详细数据 PDF
+          绑定接收每日投放日报的企业邮箱（机器人私聊）或 Lark 群 ID（发到群里，需先把机器人拉进群），每个项目各发一份：综述、渠道总体情况图和详细数据 PDF；pt options 为一条文字消息
           <span className="ml-2 font-semibold" style={{ color: "var(--purple)" }}>共 {subs.length} 个</span>
         </p>
       </header>
@@ -380,7 +380,7 @@ export function ReportSubscriptionsClient() {
           className="w-48 rounded-[8px] border px-2.5 py-1.5 text-xs outline-none focus:border-[var(--purple)]"
           style={inputStyle}
         />
-        <ProjectPicker options={data?.projects ?? []} value={projects} onChange={setProjects} label="接收的项目" />
+        <ProjectPicker options={data?.projects ?? []} value={projects} onChange={setProjects} label="接收的日报" />
         <button
           type="submit"
           disabled={adding || !email.trim()}
@@ -401,7 +401,7 @@ export function ReportSubscriptionsClient() {
           <thead>
             <tr className="border-b" style={{ borderColor: "var(--line)", color: "var(--muted)" }}>
               <th className="px-4 py-2.5 font-medium">收件人（邮箱 / 群）</th>
-              <th className="px-3 py-2.5 font-medium">接收的项目</th>
+              <th className="px-3 py-2.5 font-medium">接收的日报</th>
               <th className="px-3 py-2.5 font-medium">每日定时发送</th>
               <th className="px-3 py-2.5 font-medium">最近发送</th>
               <th className="px-3 py-2.5 font-medium">操作</th>
@@ -429,7 +429,7 @@ export function ReportSubscriptionsClient() {
                       value={s.projects}
                       disabled={busy || s.lastStatus === "sending"}
                       onChange={(v) => void patch(s, { projects: v })}
-                      label={`${s.email} 接收的项目`}
+                      label={`${s.email} 接收的日报`}
                     />
                   </td>
                   <td className="px-3 py-2.5">

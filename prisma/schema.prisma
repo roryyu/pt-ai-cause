@@ -541,7 +541,7 @@ model ReportSubscription {
   name         String    @default("") // 备注（收件人姓名/职务）
   googleReport Boolean   @default(true) @map("google_report") // 已停用：2026-12-23 起日报合并为一份，保留列仅为不删历史数据
   adjustReport Boolean   @default(true) @map("adjust_report") // 已停用，同上
-  projects     String[]  @default(["PT Gaming"]) // 接收哪些项目的日报，取值见 adjust-projects.ts，至少一个
+  projects     String[]  @default(["PT Gaming"]) // 接收哪些日报，取值见 daily-report-delivery.ts 的 DAILY_REPORTS，至少一个
   enabled      Boolean   @default(true) // 是否参与每日定时发送
   lastSentAt   DateTime? @map("last_sent_at") @db.Timestamptz(3)
   lastStatus   String?   @map("last_status") // sending（立即发送受理后）/ sent / skipped / failed

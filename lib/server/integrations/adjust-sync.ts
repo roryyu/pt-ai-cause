@@ -13,10 +13,10 @@
  * 1. 事件 slug 动态校验：逐账户拉 `/events` 终端比对自定义事件 slug（上游改名预警，不阻断）
  * 2. 建表（幂等；reset 时先 DROP 再按最新 DDL 重建 —— PK 变更/全量回补用）
  * 3. **按账户、按天分块**拉取 `/csv_report`（day×network×country_code×os_name×campaign_network 粒度，
- *    17 个可加指标；1 账户 1 天/请求，超时 90s；429/5xx 指数退避重试；多个请求并行）
+ *    19 个可加指标；1 账户 1 天/请求，超时 90s；429/5xx 指数退避重试；多个请求并行）
  * 4. CSV 解析（connectors/csv.ts，去 BOM + 数值推断）→ 归到项目 → 按项目×日整体替换 data.adjust_daily_metrics
- *    另按 day×app×network 拉取安装/注册/首存 → data.adjust_daily_app_metrics（渠道总体情况表按包名归类用）
- * 5. 挂载自定义语义模型「Adjust 投放日指标」（cause.semantic_models，17 指标/6 维）
+ *    另按 day×app×network 拉取安装/注册/首存/首投 → data.adjust_daily_app_metrics（渠道总体情况表按包名归类用）
+ * 5. 挂载自定义语义模型「Adjust 投放日指标」（cause.semantic_models，19 指标/6 维）
  * 6. 补录 Adjust 口径指标定义（cause.metrics，含派生率 formula 目录，ON CONFLICT 幂等）
  *
  * 依赖 .env：ADJUST_API_TOKEN（必填）、DATABASE_URL、
@@ -36,11 +36,11 @@ import { parseCsvTable, csvTableToObjects } from "@/lib/server/connectors/csv";
 import { computeBackoffMs } from "@/lib/server/connectors/api-cache";
 import { parseRetryAfterMs } from "@/lib/server/connectors/api";
 import {
-  ADJUST_ACCOUNTS, extraEventSlugs, isMultiProject, metricValue, projectOfApp, type AdjustAccount,
+  ADJUST_ACCOUNTS, accountSlugs, isMultiProject, metricValue, projectOfApp, type AdjustAccount,
 } from "@/lib/server/integrations/adjust-projects";
 
 /**
- * Adjust 上游指标 slug（17 个可加指标）——经活体 API 探活确认本账号有数：
+ * Adjust 上游指标 slug（19 个可加指标）——经活体 API 探活确认本账号有数：
  * 漏斗/拆分/事件/DAU/反欺诈为 BIGINT 计数，cost/adjust_cost/network_cost 为 NUMERIC 花费。
  * reinstalls（重新下载安装，官网「重新下载安装」口径）；上游无 downloads slug（活体探活 400 Unsupported metric），
  * 故本地列名直接用 reinstalls 与上游对齐，避免与 installs（首次归因安装）口径混淆。
@@ -50,7 +50,7 @@ import {
 export const ADJUST_METRIC_COLUMNS = [
   "impressions", "clicks", "installs", "reinstalls", "sessions", "base_sessions",
   "organic_installs", "non_organic_installs", "reattributions",
-  "register_events", "firstdeposit_events", "recalldeposit_events",
+  "register_events", "firstdeposit_events", "recalldeposit_events", "firstbet_events", "firstdepositbet_events",
   "daus", "rejected_installs",
   "cost", "adjust_cost", "network_cost",
 ] as const;
@@ -75,7 +75,7 @@ const REQUEST_TIMEOUT_MS = 90_000;
 const MAX_RETRIES = 3;
 
 /**
- * 本地列 ← 上游 slug + 落库转换（顺序 = INSERT 列顺序：5 维在前、17 指标在后；project 列另加在最前）。
+ * 本地列 ← 上游 slug + 落库转换（顺序 = INSERT 列顺序：5 维在前、19 指标在后；project 列另加在最前）。
  * dim=文本主键，int=BIGINT 计数（Math.round），num=NUMERIC 花费（原样）。
  */
 const COLUMN_SOURCES: ReadonlyArray<{ col: string; slug: string; kind: "dim" | "int" | "num" }> = [
@@ -96,6 +96,8 @@ const COLUMN_SOURCES: ReadonlyArray<{ col: string; slug: string; kind: "dim" | "
   { col: "register_cnt", slug: "register_events", kind: "int" },
   { col: "first_deposit_cnt", slug: "firstdeposit_events", kind: "int" },
   { col: "recall_deposit_cnt", slug: "recalldeposit_events", kind: "int" },
+  { col: "first_bet_cnt", slug: "firstbet_events", kind: "int" },
+  { col: "first_deposit_bet_cnt", slug: "firstdepositbet_events", kind: "int" },
   { col: "daus", slug: "daus", kind: "int" },
   { col: "rejected_installs", slug: "rejected_installs", kind: "int" },
   { col: "cost", slug: "cost", kind: "num" },
@@ -188,7 +190,7 @@ export function buildSyncReportParams(
   const upstreamMetrics = COLUMN_SOURCES.filter((c) => c.kind !== "dim").map((c) => c.slug);
   return {
     dimensions: [...ADJUST_DIMENSION_COLUMNS, ...(isMultiProject(account) ? ["app"] : [])].join(","),
-    metrics: [...upstreamMetrics, ...extraEventSlugs(account)].join(","),
+    metrics: accountSlugs(account, upstreamMetrics).join(","),
     date_period: datePeriod,
     utc_offset: utcOffset,
     attribution_source: ATTRIBUTION_SOURCE,
@@ -243,7 +245,7 @@ const toNumber = (v: unknown): number => {
 };
 
 /**
- * CSV 记录 → 落库行（INSERT_COLS 顺序：project、5 维、17 指标；维度取字符串，计数四舍五入，花费原样）。
+ * CSV 记录 → 落库行（INSERT_COLS 顺序：project、5 维、19 指标；维度取字符串，计数四舍五入，花费原样）。
  * 多项目账户的同一主键会按应用拆成多行，这里合并；认不出项目的应用不落库，记入 unknownApps。
  */
 export function toProjectRows(
@@ -380,7 +382,7 @@ async function replaceRows(opts: {
   }, { maxWait: 30_000, timeout: 120_000 });
 }
 
-/** 幂等建表：project + 5 维主键 + 17 指标列（计数 BIGINT、花费 NUMERIC）；已存在则跳过，存量表补 reinstalls 列。
+/** 幂等建表：project + 5 维主键 + 19 指标列（计数 BIGINT、花费 NUMERIC）；已存在则跳过，存量表补 reinstalls 列。
  * 存量表的 project 列与主键由迁移 20261224100000_adjust_tables_project 处理 */
 async function ensureTable(): Promise<void> {
   await prisma.$executeRawUnsafe(`
@@ -403,6 +405,8 @@ async function ensureTable(): Promise<void> {
       register_cnt         BIGINT NOT NULL DEFAULT 0,
       first_deposit_cnt    BIGINT NOT NULL DEFAULT 0,
       recall_deposit_cnt   BIGINT NOT NULL DEFAULT 0,
+      first_bet_cnt        BIGINT NOT NULL DEFAULT 0,
+      first_deposit_bet_cnt BIGINT NOT NULL DEFAULT 0,
       daus                 BIGINT NOT NULL DEFAULT 0,
       rejected_installs    BIGINT NOT NULL DEFAULT 0,
       cost                 NUMERIC(18,4) NOT NULL DEFAULT 0,
@@ -424,9 +428,19 @@ async function ensureTable(): Promise<void> {
   `);
   // 幂等补列（新装走上方 CREATE 已含；更旧的表无此列）
   await prisma.$executeRawUnsafe("ALTER TABLE data.adjust_daily_metrics ADD COLUMN IF NOT EXISTS reinstalls BIGINT NOT NULL DEFAULT 0");
+  // 与迁移 20261224120000_adjust_first_bet 一致
+  await prisma.$executeRawUnsafe("ALTER TABLE data.adjust_daily_metrics ADD COLUMN IF NOT EXISTS first_bet_cnt BIGINT NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS first_deposit_bet_cnt BIGINT NOT NULL DEFAULT 0");
 }
 
 // ─── 应用包日表（day×app×network） ─────────────────────────────────────────────
+
+/** 应用包日表的指标：本地列 ← 上游 slug */
+const APP_METRICS = [
+  { col: "installs", slug: "installs" },
+  { col: "register_cnt", slug: "register_events" },
+  { col: "first_deposit_cnt", slug: "firstdeposit_events" },
+  { col: "first_bet_cnt", slug: "firstbet_events" },
+] as const;
 
 /** 应用包日表每次请求覆盖的天数（3 维粒度行数少，实测 52 天约 25s） */
 const APP_CHUNK_DAYS = 30;
@@ -437,7 +451,7 @@ export function buildAppReportParams(
 ): Record<string, string> {
   return {
     dimensions: "day,app,network",
-    metrics: ["installs", "register_events", "firstdeposit_events", ...extraEventSlugs(account)].join(","),
+    metrics: accountSlugs(account, APP_METRICS.map((m) => m.slug)).join(","),
     date_period: datePeriod,
     utc_offset: utcOffset,
     attribution_source: ATTRIBUTION_SOURCE,
@@ -454,7 +468,7 @@ export function mergeDayChunks(chunks: string[], size = APP_CHUNK_DAYS): string[
   return out;
 }
 
-/** 幂等建表（与迁移 20261223100000_adjust_daily_app_metrics、20261224100000_adjust_tables_project 一致） */
+/** 幂等建表（与迁移 20261223100000_adjust_daily_app_metrics、20261224100000_adjust_tables_project、20261224130000_adjust_app_first_bet 一致） */
 async function ensureAppTable(): Promise<void> {
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS data.adjust_daily_app_metrics (
@@ -465,10 +479,12 @@ async function ensureAppTable(): Promise<void> {
       installs          BIGINT NOT NULL DEFAULT 0,
       register_cnt      BIGINT NOT NULL DEFAULT 0,
       first_deposit_cnt BIGINT NOT NULL DEFAULT 0,
+      first_bet_cnt     BIGINT NOT NULL DEFAULT 0,
       synced_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
       PRIMARY KEY (project, stat_date, app, network)
     )
   `);
+  await prisma.$executeRawUnsafe("ALTER TABLE data.adjust_daily_app_metrics ADD COLUMN IF NOT EXISTS first_bet_cnt BIGINT NOT NULL DEFAULT 0");
 }
 
 /** 拉取一个账户×区间的报告；204（无数据）返回空数组，其他非 2xx 抛错 */
@@ -517,7 +533,7 @@ async function syncChunks(
   return { total: jobs.length, upserted: written.reduce((a, b) => a + b, 0), failed, warnings };
 }
 
-const APP_COLUMNS = ["project", "stat_date", "app", "network", "installs", "register_cnt", "first_deposit_cnt"];
+const APP_COLUMNS = ["project", "stat_date", "app", "network", ...APP_METRICS.map((m) => m.col)];
 
 /** 同步应用包日表；单个区间失败只告警，不影响主表 */
 async function syncAppTable(ctx: SyncContext) {
@@ -536,7 +552,7 @@ async function syncAppTable(ctx: SyncContext) {
       }
       return [[
         project, String(r["day"]), app, String(r["network"]),
-        ...["installs", "register_events", "firstdeposit_events"].map((slug) => Math.round(toNumber(metricValue(r, project, slug)))),
+        ...APP_METRICS.map(({ slug }) => Math.round(toNumber(metricValue(r, project, slug)))),
       ]];
     });
     const written = await replaceRows({ table: "data.adjust_daily_app_metrics", columns: APP_COLUMNS, keyCount: 4, dateIndex: 1, account, rows });
@@ -549,7 +565,7 @@ async function checkEvents(ctx: SyncContext): Promise<string[]> {
   const standard = ADJUST_METRIC_COLUMNS.filter((c) => c.endsWith("_events"));
   return (await mapPool(ADJUST_ACCOUNTS, async (account) => {
     // 报表指标 slug 约定：{事件id}_events；/events 终端返回事件 id（无 _events 后缀）
-    const required = [...standard, ...extraEventSlugs(account)].map((c) => c.slice(0, -"_events".length));
+    const required = accountSlugs(account, standard).map((c) => c.slice(0, -"_events".length));
     try {
       const res = await rsFetch(ctx.base, "events", {}, { token: ctx.token, account });
       if (!res.ok) return [`${account.name}：/events 终端返回 ${res.status}，本次跳过事件 slug 校验`];
@@ -607,7 +623,7 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
     log("→ reset：DROP TABLE data.adjust_daily_metrics（清空重同步，按最新 DDL 重建）...");
     await prisma.$executeRawUnsafe("DROP TABLE IF EXISTS data.adjust_daily_metrics");
   }
-  log("→ 确保 data.adjust_daily_metrics 表存在（project + 5 维主键 + 17 指标）...");
+  log("→ 确保 data.adjust_daily_metrics 表存在（project + 5 维主键 + 19 指标）...");
   await ensureTable();
 
   // ─── 3. 按账户×天拉取 CSV 报告并替换（单块失败不阻断整批） ───────────────
@@ -627,7 +643,7 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
   const app = await syncAppTable(ctx);
   warnings.push(...app.warnings.filter((w) => !warnings.includes(w)));
 
-  // ─── 4. 语义模型挂载（先删后插，幂等；17 指标 / 6 维） ────────────────────
+  // ─── 4. 语义模型挂载（先删后插，幂等；19 指标 / 6 维） ────────────────────
   log("→ 挂载语义模型「Adjust 投放日指标」（cause.semantic_models）...");
   const fields = {
     description:
@@ -649,6 +665,8 @@ export async function runAdjustSync(options: AdjustSyncOptions = {}): Promise<Ad
       { id: "register_cnt", name: "注册数", column: "register_cnt", agg: "sum", unit: "人", apiSlug: "register_events", description: "Register 自定义事件数" },
       { id: "first_deposit_cnt", name: "首存数（FD）", column: "first_deposit_cnt", agg: "sum", unit: "人", apiSlug: "firstdeposit_events", description: "FirstDeposit 自定义事件数" },
       { id: "recall_deposit_cnt", name: "复存数（RD）", column: "recall_deposit_cnt", agg: "sum", unit: "人", apiSlug: "recalldeposit_events", description: "RecallDeposit 自定义事件数" },
+      { id: "first_bet_cnt", name: "首次投注数（FirstBet）", column: "first_bet_cnt", agg: "sum", unit: "次", apiSlug: "firstbet_events", description: "FirstBet 自定义事件数。Okada、FBM、NWR 的数量多于注册数，不能当作新增用户数；Hann 没有上报" },
+      { id: "first_deposit_bet_cnt", name: "首充且投注数", column: "first_deposit_bet_cnt", agg: "sum", unit: "次", apiSlug: "firstdepositbet_events", description: "FirstDepositBet（部分账户名为 FirstDeposit&Bet）自定义事件数。FBM、Hann 没有数据" },
       { id: "daus", name: "日活跃用户", column: "daus", agg: "sum", unit: "人", description: "日活跃用户数（按归因来源拆分；跨日汇总为人日累加口径，求平均日活需除以天数）" },
       { id: "rejected_installs", name: "拒绝安装（反欺诈）", column: "rejected_installs", agg: "sum", unit: "次", description: "Adjust 判定为欺诈而拒绝的安装数" },
       { id: "cost", name: "广告花费", column: "cost", agg: "sum", unit: "美元", description: "广告总花费（click+impression+install+event cost）" },

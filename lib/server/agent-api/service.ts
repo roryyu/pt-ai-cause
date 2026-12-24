@@ -52,11 +52,17 @@ async function googleAdsScopeViolation(sql: string): Promise<string | null> {
 
 // ─── 问答数据范围（/ask 链路不查询 Adjust 数据） ───────────────────────────────
 
-/** /ask 不可查询的本地表（Adjust 同步落地表）：sql_query 拒绝、inspect_schema 隐藏 */
-export const ASK_EXCLUDED_TABLES = new Set(["adjust_daily_metrics"]);
+/**
+ * /ask 不可查询的本地表：sql_query 拒绝、inspect_schema 隐藏、语义模型剔除。
+ * Adjust 落地表按前缀匹配，以后新增的 adjust_daily_* 表自动包含；cause.api_query_cache 里存有 Adjust API 的原始返回。
+ */
+const ASK_EXCLUDED_TABLE_RE = /\b(?:adjust_daily_\w+|api_query_cache)\b/i;
+
+/** 表名或 SQL 中出现的不可查询表；没有时返回 null */
+export const findAskExcludedTable = (text: string): string | null => ASK_EXCLUDED_TABLE_RE.exec(text)?.[0].toLowerCase() ?? null;
 
 /** /ask 可用的已同步落地白名单表（LOCAL_SYNCED_TABLES 去掉不可查询的表） */
-export const ASK_SYNCED_TABLES = new Set([...LOCAL_SYNCED_TABLES].filter((t) => !ASK_EXCLUDED_TABLES.has(t)));
+export const ASK_SYNCED_TABLES = new Set([...LOCAL_SYNCED_TABLES].filter((t) => !findAskExcludedTable(t)));
 
 /** 是否为 Adjust 官方域名 API 源（/ask 链路不装配、不展示） */
 export function isAdjustSource(source: Pick<ResolvedDataSource, "type" | "apiConfig">): boolean {
@@ -70,7 +76,7 @@ export function excludeAdjustModels(
 ): SemanticModelDef[] {
   const adjustSourceIds = new Set(sources.filter(isAdjustSource).map((s) => s.id));
   return models.filter((m) =>
-    !ASK_EXCLUDED_TABLES.has(m.table.toLowerCase()) && !(m.dataSourceId && adjustSourceIds.has(m.dataSourceId)));
+    !findAskExcludedTable(m.table) && !(m.dataSourceId && adjustSourceIds.has(m.dataSourceId)));
 }
 
 // ─── 大表查询护栏（Google Ads 搜索词表，百万行级） ─────────────────────────────
@@ -279,8 +285,8 @@ export type AgentSqlResult =
 /** 只读 SQL 查询（data schema）：全部护栏在服务端强制，返回完整结果（≤300 行），展示截断由调用方决定 */
 export async function agentSqlQuery(sql: string, scope: AgentScope = "ask"): Promise<AgentSqlResult> {
   try {
-    // 问答数据范围：不可查询的表（Adjust 同步落地表）无论总开关如何一律拦截
-    const excluded = [...ASK_EXCLUDED_TABLES].find((t) => new RegExp(`\\b${t}\\b`, "i").test(sql));
+    // 问答数据范围：不可查询的表（Adjust 数据）无论总开关如何一律拦截
+    const excluded = findAskExcludedTable(sql);
     if (excluded) {
       return { ok: false, reason: "excluded_table", error: `表 ${excluded} 不在问答查询范围内，不可查询` };
     }
@@ -325,7 +331,7 @@ export async function agentSqlQuery(sql: string, scope: AgentScope = "ask"): Pro
 /** 可见表（受限模式下仅暴露已同步落地白名单表；不可查询的表始终隐藏） */
 async function visibleTables(scope: AgentScope): Promise<TableMeta[]> {
   const tables = (await introspectSchema(env.DATABASE_URL, "data"))
-    .filter((t) => !ASK_EXCLUDED_TABLES.has(t.table.toLowerCase()));
+    .filter((t) => !findAskExcludedTable(t.table));
   if (scope === "google_ads") return tables.filter((t) => GOOGLE_ADS_SCOPE_TABLES.has(t.table.toLowerCase()));
   return env.ASK_LOCAL_SQL_ENABLED ? tables : tables.filter((t) => ASK_SYNCED_TABLES.has(t.table.toLowerCase()));
 }

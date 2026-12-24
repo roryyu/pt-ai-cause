@@ -122,7 +122,8 @@ describe("excludeAdjustModels 纯函数", () => {
   const other: SemanticModelDef = { ...ADJUST_MODEL, id: "m_other", name: "其他", table: "other_daily", dataSourceId: null };
 
   it("按落地表名剔除（无血缘数据源时同样生效）", () => {
-    expect(excludeAdjustModels([{ ...ADJUST_MODEL, dataSourceId: null }, other], [])).toEqual([other]);
+    const appModel = { ...ADJUST_MODEL, id: "m_app", table: "adjust_daily_app_metrics", dataSourceId: null };
+    expect(excludeAdjustModels([{ ...ADJUST_MODEL, dataSourceId: null }, appModel, other], [])).toEqual([other]);
   });
 
   it("按血缘关联的 Adjust 数据源剔除（表名不同也剔除）", () => {
