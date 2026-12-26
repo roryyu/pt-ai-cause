@@ -11,7 +11,7 @@
  * - `scripts/sync-google-ads-data.ts`（CLI 手动/外部 cron 直跑，支持 --days / --from+--to）
  * - `POST /api/v1/syncs/google-ads`（服务内触发，如：
  *   `0 10 * * * curl -X POST http://localhost:3100/api/v1/syncs/google-ads`，
- *   每日拉账户时区的昨日数据；幂等可重跑）
+ *   不带参数时：全部表拉账户时区的昨日，日报表与事件表另外重拉前七天（见 buildSyncPasses）；幂等可重跑）
  *
  * 链路：
  * 1. 读取已注册数据源「Google Ads」config（customerId / loginCustomerId / loginCustomerIds，init-google-ads-source.ts 注册）
@@ -443,6 +443,11 @@ const BUDGET_DIM_COUNT = 3;
 export const SYNC_TABLE_KEYS = ["daily", "event", "keyword", "asset", "searchkey", "tcpa", "budget"] as const;
 export type SyncTableKey = (typeof SYNC_TABLE_KEYS)[number];
 
+/** 每日同步时重拉多天的表：Google 会在之后几天补回转化、修正花费，只拉一次会停在次日早上的旧值 */
+export const REFRESH_TABLES: readonly SyncTableKey[] = ["daily", "event"];
+/** 上述两表每日同步覆盖的天数（含昨日，即 -7d:-1d） */
+export const REFRESH_DAYS = 7;
+
 /** 语义模型指标定义（唯一来源：语义层挂载与 daily-metrics-google 直查接口共用，改口径只改这里） */
 export interface GoogleAdsMetricDef { id: string; name: string; column: string; agg: "sum" | "avg"; unit: string; description: string }
 export const GOOGLE_ADS_METRICS: GoogleAdsMetricDef[] = [
@@ -492,7 +497,7 @@ export class GoogleAdsSyncConfigError extends Error {
 }
 
 export interface GoogleAdsSyncOptions {
-  /** 回补天数（默认 1：仅昨日；Google Ads 转化回传有延迟，可放大覆盖修正窗口）；与 from/to 互斥 */
+  /** 回补天数，对所选的全部表生效；缺省（且未给 from/to）为每日同步：全部表拉昨日，日报与事件表重拉前七天 */
   days?: number;
   /** 绝对区间起（YYYY-MM-DD，含端点，账户时区）；与 to 同时提供时优先于 days */
   from?: string;
@@ -533,6 +538,8 @@ export interface GoogleAdsSyncResult {
   ok: boolean;
   /** 整体回补窗口（相对 -Nd:-1d 或绝对 from:to，各账户时区口径） */
   datePeriod: string;
+  /** 每日同步时，日报与事件表在 datePeriod 之外另行重拉的窗口（-7d:-2d）；指定了日期范围时无此项 */
+  refreshPeriod?: string;
   /** 各客户账户同步明细（经理模式下为其下全部启用投放账户） */
   accounts: GoogleAdsSyncAccountResult[];
   /** 本次 upsert 行数（各分块累加，日报表） */
@@ -599,6 +606,25 @@ export function buildSyncDates(options: { days?: number; from?: string; to?: str
   const dates: string[] = [];
   for (let i = days; i >= 1; i--) dates.push(minusDays(today, i));
   return dates;
+}
+
+/** 一轮同步：这些表 × 这些日期 */
+export interface SyncPass { tables: Set<SyncTableKey>; dates: string[] }
+
+/**
+ * 拆分同步轮次。
+ * - 指定了 days 或 from/to：只有一轮，所选的表都按该范围拉取。
+ * - 都没指定（每日同步）：第一轮所选的表都拉昨日；第二轮只对日报与事件表重拉更早的六天，合计正好前七天。
+ *   第二轮放在所有账户的昨日之后，配额不足或中断时，优先保证昨日数据完整。
+ */
+export function buildSyncPasses(options: Pick<GoogleAdsSyncOptions, "days" | "from" | "to" | "tables">, timeZone: string, now = new Date()): SyncPass[] {
+  const tables = new Set<SyncTableKey>(options.tables?.length ? options.tables : SYNC_TABLE_KEYS);
+  const passes: SyncPass[] = [{ tables, dates: buildSyncDates(options, timeZone, now) }];
+  if (options.days === undefined && options.from === undefined && options.to === undefined) {
+    const refresh = REFRESH_TABLES.filter((t) => tables.has(t));
+    if (refresh.length) passes.push({ tables: new Set(refresh), dates: buildSyncDates({ days: REFRESH_DAYS }, timeZone, now).slice(0, -1) });
+  }
+  return passes;
 }
 
 /** 组装单日 GAQL（无 LIMIT：v26 固定页 10000 行，靠 nextPageToken 翻页取全） */
@@ -1129,6 +1155,20 @@ async function upsertBatch(table: string, cols: readonly string[], dimCount: num
   return upserted;
 }
 
+/**
+ * 清掉某账户某日不在本次上游结果里的旧行，使重拉后的当日数据与 Google 完全一致：只 upsert 不会移除多余行，
+ * 残留会让合计偏大（实例：9418580384 的 12-03 残留过一行错误的 Campaign 花费）。
+ * 上游返回空时不清理，避免偶发空响应误删整天数据。
+ */
+async function deleteStaleRows(table: string, keyCols: readonly string[], date: string, customerId: string, keys: string[]): Promise<number> {
+  if (keys.length === 0) return 0;
+  return prisma.$executeRawUnsafe(
+    `DELETE FROM ${table}
+     WHERE stat_date = $1::date AND customer_id = $2 AND concat_ws('|', ${keyCols.join(", ")}) <> ALL($3::text[])`,
+    date, customerId, keys,
+  );
+}
+
 // ─── 主流程 ───────────────────────────────────────────────────────────────────
 
 export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Promise<GoogleAdsSyncResult> {
@@ -1138,7 +1178,6 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   const unknownTables = (options.tables ?? []).filter((t) => !(SYNC_TABLE_KEYS as readonly string[]).includes(t));
   if (unknownTables.length) throw new Error(`未知表：${unknownTables.join(",")}（可选 ${SYNC_TABLE_KEYS.join(",")}）`);
   const tables = new Set<SyncTableKey>(options.tables?.length ? options.tables : SYNC_TABLE_KEYS);
-  const want = (key: SyncTableKey) => tables.has(key);
 
   // ─── 1. 读取数据源配置（init-google-ads-source.ts 注册） ──────────────────────
   const sources = await prisma.$queryRawUnsafe<Array<{ id: string; config: unknown }>>(
@@ -1232,21 +1271,23 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
   let searchkeyUpserted = 0;
   let tcpaUpserted = 0;
   let budgetUpserted = 0;
+  let staleDeleted = 0;
   let chunks = 0;
   const failedDays: string[] = [];
-  const accountResults: GoogleAdsSyncAccountResult[] = [];
-  for (const account of accounts) {
-    const dates = buildSyncDates(options, account.timeZone);
+  const accountResults: GoogleAdsSyncAccountResult[] = accounts.map((account) => ({
+    customerId: account.id, customerName: account.name, currencyCode: account.currencyCode, timeZone: account.timeZone,
+    upserted: 0, eventUpserted: 0, keywordUpserted: 0, assetUpserted: 0, searchkeyUpserted: 0, tcpaUpserted: 0, budgetUpserted: 0, failedDays: [],
+  }));
+  // 按轮次展开：先跑完所有账户的第一轮，再跑第二轮；同一时刻取一次 now，避免跨零点时两轮日期错位
+  const now = new Date();
+  const accountPasses = accounts.map((account) => buildSyncPasses(options, account.timeZone, now));
+  const passCount = Math.max(...accountPasses.map((p) => p.length));
+  const work = Array.from({ length: passCount }, (_, pass) => accounts.map((account, i) => ({ account, pass, plan: accountPasses[i]![pass]!, stats: accountResults[i]! }))).flat();
+  for (const { account, pass, plan, stats } of work) {
+    const { dates } = plan;
+    const want = (key: SyncTableKey) => plan.tables.has(key);
     chunks += dates.length;
-    let accountUpserted = 0;
-    let accountEventUpserted = 0;
-    let accountKeywordUpserted = 0;
-    let accountAssetUpserted = 0;
-    let accountSearchkeyUpserted = 0;
-    let accountTcpaUpserted = 0;
-    let accountBudgetUpserted = 0;
-    const accountFailed: string[] = [];
-    log(`→ 账户 ${account.id}「${account.name}」回补 ${dates.length} 天（${dates[0]} … ${dates[dates.length - 1]}）...`);
+    log(`→ 账户 ${account.id}「${account.name}」${pass === 0 ? "回补" : `重拉 ${[...plan.tables].join(", ")}`} ${dates.length} 天（${dates[0]} … ${dates[dates.length - 1]}）...`);
     // 预算变更记录（每账户每次同步拉一次）：用于把当前预算倒推成各日预算；拉取失败则全部记为估计值
     const budgetChanges = new Map<string, BudgetChange[]>();
     let budgetHistoryStart = "9999-12-31";
@@ -1279,7 +1320,8 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
           const valid = rows.filter((r) => fieldValue(r, "segments.date") && fieldValue(r, "campaign.id"));
           const n = valid.length ? await upsertBatch(TABLE, INSERT_COLS, DIM_COUNT, valid.map(rowToValues)) : 0;
           upserted += n;
-          accountUpserted += n;
+          stats.upserted += n;
+          staleDeleted += await deleteStaleRows(TABLE, ["campaign_id"], date, account.id, valid.map((r) => String(fieldValue(r, "campaign.id"))));
           dayRows += valid.length;
           summary.push(`日报 ${valid.length} 行 upsert ${n}`);
         }
@@ -1289,7 +1331,8 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
           const eventValues = eventRows.map(eventRowToValues).filter((v): v is unknown[] => v !== null);
           const en = eventValues.length ? await upsertBatch(EVENT_TABLE, EVENT_INSERT_COLS, EVENT_DIM_COUNT, eventValues) : 0;
           eventUpserted += en;
-          accountEventUpserted += en;
+          stats.eventUpserted += en;
+          staleDeleted += await deleteStaleRows(EVENT_TABLE, ["campaign_id", "action"], date, account.id, eventValues.map((v) => `${v[EVENT_INSERT_COLS.indexOf("campaign_id")]}|${v[EVENT_INSERT_COLS.indexOf("action")]}`));
           dayRows += eventValues.length;
           summary.push(`事件 ${eventValues.length} 行 upsert ${en}`);
         }
@@ -1299,7 +1342,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
           const keywordValues = keywordRows.map(keywordRowToValues).filter((v): v is unknown[] => v !== null);
           const kn = keywordValues.length ? await upsertBatch(KEYWORD_TABLE, KEYWORD_COLUMNS.map((c) => c.col), KEYWORD_DIM_COUNT, keywordValues) : 0;
           keywordUpserted += kn;
-          accountKeywordUpserted += kn;
+          stats.keywordUpserted += kn;
           dayRows += keywordValues.length;
           summary.push(`关键词 ${keywordValues.length} 行 upsert ${kn}`);
         }
@@ -1315,7 +1358,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
             assetCounts.push(`${source} ${assetValues.length}`);
           }
           assetUpserted += an;
-          accountAssetUpserted += an;
+          stats.assetUpserted += an;
           summary.push(`素材（${assetCounts.join(" / ")}）upsert ${an}`);
         }
         if (want("searchkey")) {
@@ -1331,7 +1374,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
             searchkeyCounts.push(`${source} ${termValues.length}`);
           }
           searchkeyUpserted += sn;
-          accountSearchkeyUpserted += sn;
+          stats.searchkeyUpserted += sn;
           summary.push(`搜索词（${searchkeyCounts.join(" / ")}）upsert ${sn}`);
         }
         if (want("tcpa")) {
@@ -1340,7 +1383,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
           const tcpaValues = tcpaRows.map(tcpaRowToValues).filter((v): v is unknown[] => v !== null);
           const tn = tcpaValues.length ? await upsertBatch(TCPA_TABLE, TCPA_COLUMNS.map((c) => c.col), TCPA_DIM_COUNT, tcpaValues) : 0;
           tcpaUpserted += tn;
-          accountTcpaUpserted += tn;
+          stats.tcpaUpserted += tn;
           dayRows += tcpaValues.length;
           summary.push(`tCPA ${tcpaValues.length} 行 upsert ${tn}`);
         }
@@ -1350,7 +1393,7 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
           const budgetValues = budgetRows.map((r) => budgetRowToValues(r, budgetChanges, budgetHistoryStart)).filter((v): v is unknown[] => v !== null);
           const bn = budgetValues.length ? await upsertBatch(BUDGET_TABLE, BUDGET_COLUMNS.map((c) => c.col), BUDGET_DIM_COUNT, budgetValues) : 0;
           budgetUpserted += bn;
-          accountBudgetUpserted += bn;
+          stats.budgetUpserted += bn;
           dayRows += budgetValues.length;
           summary.push(`预算 ${budgetValues.length} 行 upsert ${bn}`);
         }
@@ -1362,12 +1405,11 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         failedDays.push(`${account.id}:${date}`);
-        accountFailed.push(date);
+        stats.failedDays.push(date);
         warnings.push(`分块 ${account.id}:${date} 同步失败（已跳过，可单独重跑）：${msg}`);
         log(`   ⚠️ ${account.id}/${date} 失败：${msg}`);
       }
     }
-    accountResults.push({ customerId: account.id, customerName: account.name, currencyCode: account.currencyCode, timeZone: account.timeZone, upserted: accountUpserted, eventUpserted: accountEventUpserted, keywordUpserted: accountKeywordUpserted, assetUpserted: accountAssetUpserted, searchkeyUpserted: accountSearchkeyUpserted, tcpaUpserted: accountTcpaUpserted, budgetUpserted: accountBudgetUpserted, failedDays: accountFailed });
   }
 
   // ─── 5. 语义层挂载（日报表 + 6 张明细表的语义模型与口径指标，幂等） ──────────
@@ -1397,12 +1439,13 @@ export async function runGoogleAdsSync(options: GoogleAdsSyncOptions = {}): Prom
     ` / 总点击 ${totalsOut?.clicks.toLocaleString() ?? 0} / 总花费 ${(totalsOut?.cost ?? 0).toFixed(2)}（账户币种）` +
     ` / 总转化 ${totalsOut?.conversions.toFixed(1) ?? 0}（本次 ${accounts.length} 账户 ${chunks} 分块 upsert 日报 ${upserted} 行 / 事件 ${eventUpserted} 行 / 关键词 ${keywordUpserted} 行 / 素材 ${assetUpserted} 行 / 搜索词 ${searchkeyUpserted} 行 / tCPA ${tcpaUpserted} 行 / 预算 ${budgetUpserted} 行，失败 ${failedDays.length} 块）`,
   );
+  if (staleDeleted) log(`   清理不在上游结果里的旧行 ${staleDeleted} 行（日报表与事件表）`);
   for (const warning of warnings) log(`⚠️ ${warning}`);
 
   const skipped = upserted === 0 && eventUpserted === 0 && keywordUpserted === 0 && assetUpserted === 0 && searchkeyUpserted === 0 && tcpaUpserted === 0 && budgetUpserted === 0 && failedDays.length === 0 ? "区间无数据（Google 省略无指标日）" : undefined;
   return {
     ok: failedDays.length < chunks,
-    datePeriod, accounts: accountResults,
+    datePeriod, ...(passCount > 1 ? { refreshPeriod: `-${REFRESH_DAYS}d:-2d` } : {}), accounts: accountResults,
     upserted, eventUpserted, keywordUpserted, assetUpserted, searchkeyUpserted, tcpaUpserted, budgetUpserted, chunks, failedDays,
     ...(skipped ? { skipped } : {}),
     warnings, totals: totalsOut,

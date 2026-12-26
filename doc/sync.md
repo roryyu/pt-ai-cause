@@ -13,7 +13,7 @@
 | 时区 | 各客户账号自己的时区（目前都是 UTC+8） | `ADJUST_RS_UTC_OFFSET`，默认 `+08:00` |
 | 落地表 | `data.google_ads_daily_*` 共 7 张 | `data.adjust_daily_metrics`、`data.adjust_daily_app_metrics` 2 张 |
 | 粒度 | 日 × 客户账号 × Campaign（明细表再往下拆） | 日 × network × 国家 × 系统 × 计划 |
-| 默认同步范围 | 昨天（`--days 1`，按账户时区） | 近 3 天（`--days 3`，覆盖 Adjust 的数据修正） |
+| 默认同步范围 | 全部 7 张表拉昨天；日报表、转化事件表重拉前七天（按账户时区） | 近 3 天（`--days 3`，覆盖 Adjust 的数据修正） |
 | 核心代码 | `lib/server/integrations/google-ads-sync.ts` | `lib/server/integrations/adjust-sync.ts` |
 | CLI | `scripts/sync-google-ads-data.ts` | `scripts/sync-adjust-data.ts` |
 | HTTP 触发 | `POST /api/v1/syncs/google-ads` | `POST /api/v1/syncs/adjust` |
@@ -86,10 +86,20 @@
 
 | 参数 | 说明 |
 | --- | --- |
-| `--days N` | 近 N 天，默认 1（昨天）。转化回传有延迟，需要修正近几天时用 `--days 3` |
+| 不带日期参数 | **每日同步**，cron 用的就是这个。全部表拉昨天，日报表和转化事件表重拉前七天，见下文 |
+| `--days N` | 近 N 天，对所选的全部表生效。`--days 1` 只拉昨天，不重拉前七天 |
 | `--from / --to` | 绝对日期区间（含两端），单次最多 400 天 |
 | `--tables` | 只同步部分表：`daily,event,keyword,asset,searchkey,tcpa,budget`，回补单表时省 API 配额 |
 | `--accounts` | 只同步指定客户账号，新账号回补历史时用 |
+
+**每日同步为什么重拉前七天**：Google 会在之后几天补回转化、修正花费。只在次日早上拉一次，数字会停在当时的旧值，单日转化可能少两三成。
+
+- 只重拉 `google_ads_daily_metrics` 和 `google_ads_daily_event_metrics`，其余五张表仍只拉昨天，节省配额。
+- 前七天指昨天和它之前的六天，按各账户时区计算。规则在 `buildSyncPasses`，天数和表是常量 `REFRESH_DAYS`、`REFRESH_TABLES`。
+- 分两轮：先拉完所有账户的昨天，再重拉更早的六天。配额不足或中断时，优先保证昨天的数据完整。
+- 这两张表每次拉取后，会删掉该账户该日不在 Google 返回结果里的旧行，避免多算。Google 返回空或请求失败时不删。
+- 请求数：每个账户每天多 12 次，9 个账户约多 108 次，合计约 220 次。
+- 超过七天才回传的转化不会自动更新，需要时用 `--from / --to --tables daily,event` 重拉。
 
 ### 3.2 各表的来源与设计原因
 
@@ -335,7 +345,7 @@ LIMIT 10000
 ## 8. 常用命令
 
 ```bash
-# Google Ads：昨天（默认）/ 近 3 天 / 指定区间 / 只补某张表 / 只补某个账号
+# Google Ads：每日同步（默认：全部表昨天，日报与事件表前七天）/ 近 3 天 / 指定区间 / 只补某张表 / 只补某个账号
 npx tsx scripts/sync-google-ads-data.ts
 npx tsx scripts/sync-google-ads-data.ts --days 3
 npx tsx scripts/sync-google-ads-data.ts --from 2026-12-12 --to 2026-12-15

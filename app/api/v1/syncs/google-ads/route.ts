@@ -15,7 +15,7 @@ import {
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const SyncGoogleAdsSchema = z
   .object({
-    /** 回补天数（默认 1：仅昨日，按账户时区；Google Ads 转化回传有延迟，可放大覆盖修正窗口） */
+    /** 回补天数，对全部所选表生效；与 from/to 都不传时为每日同步：全部表拉昨日，日报与事件表重拉前七天（按账户时区） */
     days: z.number().int().min(1).max(400).optional(),
     /** 绝对区间起（YYYY-MM-DD，含端点，账户时区）；与 to 同时提供时按绝对日期回补历史中段，优先于 days */
     from: z.string().regex(ISO_DATE).optional(),
@@ -46,7 +46,7 @@ const SyncGoogleAdsSchema = z
  * 定时驱动方式（项目无常驻定时器，与 /api/v1/syncs/adjust 同一约定）：
  * 外部 cron 每日调用，如：
  *   0 10 * * * curl -X POST http://localhost:3100/api/v1/syncs/google-ads
- * （每日拉账户时区的昨日数据；幂等可重跑。转化回传延迟需回补时 -d '{"days":3}'）
+ * （全部表拉账户时区的昨日，日报与事件表重拉前七天以覆盖转化延迟回传；幂等可重跑。只拉昨日用 -d '{"days":1}'）
  * 回补历史中段用绝对区间：-d '{"from":"2026-05-01","to":"2026-05-30"}'
  * 只回补部分表（省 API 配额）：-d '{"from":"2026-10-01","to":"2026-12-07","tables":["searchkey"]}'
  */
